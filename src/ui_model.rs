@@ -76,6 +76,7 @@ pub enum UiCommand {
     RestoreAll,
     RestoreEntry(Identity),
     SetIgnored(Identity, bool),
+    SetLaunch(Identity, bool),
     DeleteEntry(Identity),
     SetAutostart(bool),
     SetSettings(SettingsEdit),
@@ -173,8 +174,10 @@ impl Bridge {
 // ----------------------------------------------------------- formatting ----
 
 /// Short sentence for the overview page.
-pub fn status_sentence(watching: bool) -> &'static str {
-    if watching {
+pub fn status_sentence(watching: bool, watch_always: bool) -> &'static str {
+    if watching && watch_always {
+        "WindowKeeper beobachtet neu öffnende Fenster dauerhaft und setzt sie an ihren Platz."
+    } else if watching {
         "WindowKeeper beobachtet spät startende Fenster und platziert sie automatisch."
     } else {
         "Bereit – beim Start wird das zuletzt gespeicherte Layout wiederhergestellt."
@@ -306,6 +309,7 @@ mod tests {
                 },
             },
             ignored: false,
+            launch: true,
         }
     }
 
@@ -360,8 +364,9 @@ mod tests {
 
     #[test]
     fn status_sentences() {
-        assert!(status_sentence(true).contains("beobachtet"));
-        assert!(status_sentence(false).contains("zuletzt gespeicherte"));
+        assert!(status_sentence(true, true).contains("dauerhaft"));
+        assert!(status_sentence(true, false).contains("beobachtet"));
+        assert!(status_sentence(false, false).contains("zuletzt gespeicherte"));
     }
 
     #[test]

@@ -1,10 +1,14 @@
 //! Persisted layout: saved window placements and the merge logic.
 
 use crate::geometry::Placement;
-use crate::matching::{match_windows, Identity};
+use crate::matching::{canonical_exe_key, match_windows, Identity};
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::Path;
+
+fn default_true() -> bool {
+    true
+}
 
 /// Maximum number of saved entries per exe+class group.
 pub const MAX_PER_GROUP: usize = 12;
@@ -19,6 +23,9 @@ pub struct Entry {
     /// never restored automatically (only via the per-entry button).
     #[serde(default)]
     pub ignored: bool,
+    /// Start this app when WindowKeeper starts (if `launch_on_start` is on).
+    #[serde(default = "default_true")]
+    pub launch: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,8 +95,10 @@ impl Layout {
             match m {
                 Some(si) if self.windows[si].ignored => {}
                 Some(si) => {
+                    let launch = self.windows[si].launch;
                     self.windows[si] = Entry {
                         ignored: false,
+                        launch,
                         ..entry
                     }
                 }
@@ -108,7 +117,7 @@ impl Layout {
             let group: Vec<usize> = (0..self.windows.len())
                 .filter(|&j| {
                     let o = &self.windows[j].identity;
-                    o.exe_path.eq_ignore_ascii_case(&id.exe_path)
+                    canonical_exe_key(&o.exe_path) == canonical_exe_key(&id.exe_path)
                         && o.class_name.eq_ignore_ascii_case(&id.class_name)
                 })
                 .collect();
@@ -163,6 +172,7 @@ mod tests {
                 monitor: MonitorRef::default(),
             },
             ignored: false,
+            launch: true,
         }
     }
 
@@ -221,6 +231,7 @@ mod tests {
         let l: Layout = serde_json::from_str(json).unwrap();
         assert_eq!(l.windows.len(), 1);
         assert!(!l.windows[0].ignored);
+        assert!(l.windows[0].launch);
     }
 
     #[test]

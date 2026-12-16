@@ -28,8 +28,36 @@ pub fn is_generic_class(class: &str) -> bool {
         .any(|g| g.eq_ignore_ascii_case(class))
 }
 
-fn norm_path(p: &str) -> String {
-    p.replace('/', "\\").to_lowercase()
+/// Normalize an executable path for matching across case, slashes and
+/// versioned app folders (e.g. Squirrel `app-1.0.9165` or `WindowsApps` MSIX).
+pub fn canonical_exe_key(p: &str) -> String {
+    let lower = p.replace('/', "\\").to_lowercase();
+    let parts: Vec<&str> = lower.split('\\').collect();
+    let mut out: Vec<String> = Vec::with_capacity(parts.len());
+    for (i, &seg) in parts.iter().enumerate() {
+        let prev = i.checked_sub(1).and_then(|j| parts.get(j)).copied();
+        if let Some(rest) = seg.strip_prefix("app-") {
+            if !rest.is_empty()
+                && rest.bytes().next().is_some_and(|b| b.is_ascii_digit())
+                && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            {
+                out.push("app-*".into());
+                continue;
+            }
+        }
+        if prev == Some("windowsapps") {
+            if let Some((before, publisher)) = seg.split_once("__") {
+                if let Some((pkg, ver)) = before.split_once('_') {
+                    if !pkg.is_empty() && ver.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+                        out.push(format!("{pkg}__{publisher}"));
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(seg.into());
+    }
+    out.join("\\")
 }
 
 /// Normalize a title for comparison (case, whitespace, "modified" markers).
@@ -54,7 +82,7 @@ fn similarity(a: &str, b: &str) -> usize {
 }
 
 fn same_group(a: &Identity, b: &Identity) -> bool {
-    norm_path(&a.exe_path) == norm_path(&b.exe_path)
+    canonical_exe_key(&a.exe_path) == canonical_exe_key(&b.exe_path)
         && a.class_name.eq_ignore_ascii_case(&b.class_name)
 }
 
@@ -178,5 +206,34 @@ mod tests {
     #[test]
     fn modified_marker_is_ignored() {
         assert_eq!(norm_title("*Untitled "), norm_title("untitled"));
+    }
+
+    #[test]
+    fn versioned_app_paths_match_after_update() {
+        let saved = [
+            id(
+                r"C:\Users\me\AppData\Local\Discord\app-1.0.9165\Discord.exe",
+                "Chrome_WidgetWin_1",
+                "Discord",
+            ),
+            id(
+                r"C:\Program Files\WindowsApps\MSTeams_24295.605.3225.8804_x64__8wekyb3d8bbwe\ms-teams.exe",
+                "TeamsWebView",
+                "Chat | Microsoft Teams",
+            ),
+        ];
+        let live = [
+            id(
+                r"C:\Users\me\AppData\Local\Discord\app-1.0.9199\Discord.exe",
+                "Chrome_WidgetWin_1",
+                "Discord",
+            ),
+            id(
+                r"C:\Program Files\WindowsApps\MSTeams_25001.1.2.3_x64__8wekyb3d8bbwe\ms-teams.exe",
+                "TeamsWebView",
+                "Kalender | Microsoft Teams",
+            ),
+        ];
+        assert_eq!(match_windows(&saved, &live), vec![Some(0), Some(1)]);
     }
 }

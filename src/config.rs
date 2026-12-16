@@ -10,7 +10,11 @@ pub const WATCH_MINUTES_MAX: u32 = 24 * 60;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// How long (minutes) late-appearing windows are restored after start.
+    /// Start saved (non-ignored) applications when WindowKeeper starts.
+    pub launch_on_start: bool,
+    /// Keep watching for newly opened windows indefinitely (overrides `restore_watch_minutes`).
+    pub watch_always: bool,
+    /// How long (minutes) late-appearing windows are restored after start (when `watch_always` is false).
     pub restore_watch_minutes: u32,
     /// Check for updates at startup (at most once per day).
     pub check_updates_on_start: bool,
@@ -23,6 +27,8 @@ pub struct Config {
 /// The user editable subset of [`Config`] (what the settings page shows).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SettingsEdit {
+    pub launch_on_start: bool,
+    pub watch_always: bool,
     pub restore_watch_minutes: u32,
     pub check_updates_on_start: bool,
 }
@@ -36,6 +42,8 @@ impl Default for SettingsEdit {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            launch_on_start: true,
+            watch_always: true,
             restore_watch_minutes: 10,
             check_updates_on_start: true,
             last_update_check: 0,
@@ -55,6 +63,8 @@ impl Config {
     /// anything changed.
     pub fn apply_settings(&mut self, s: &SettingsEdit) -> bool {
         let before = self.clone();
+        self.launch_on_start = s.launch_on_start;
+        self.watch_always = s.watch_always;
         self.restore_watch_minutes = s.restore_watch_minutes;
         self.check_updates_on_start = s.check_updates_on_start;
         *self = self.clone().sanitized();
@@ -63,6 +73,8 @@ impl Config {
 
     pub fn settings(&self) -> SettingsEdit {
         SettingsEdit {
+            launch_on_start: self.launch_on_start,
+            watch_always: self.watch_always,
             restore_watch_minutes: self.restore_watch_minutes,
             check_updates_on_start: self.check_updates_on_start,
         }
@@ -104,6 +116,8 @@ mod tests {
     #[test]
     fn defaults() {
         let c = Config::default();
+        assert!(c.launch_on_start);
+        assert!(c.watch_always);
         assert_eq!(c.restore_watch_minutes, 10);
         assert!(c.check_updates_on_start);
     }
