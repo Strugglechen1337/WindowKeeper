@@ -269,6 +269,7 @@ fn describe_window(
                 monitor: MonitorRef::from_desc(mon),
             },
             ignored: false,
+            launch: true,
         })
     }
 }
@@ -394,7 +395,13 @@ pub fn apply(id: isize, p: &Placement, mons: &[MonitorDesc]) -> bool {
                             return true;
                         }
                     }
+                    // Restore first so Windows reliably moves the window onto the target monitor.
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                } else if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 }
+                let flags: SET_WINDOW_POS_FLAGS = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+                let _ = SetWindowPos(hwnd, None, rect.x, rect.y, rect.w, rect.h, flags);
                 set_placement(hwnd, &rect, off, SW_SHOWMAXIMIZED.0, 0)
             }
             ShowState::Minimized => {

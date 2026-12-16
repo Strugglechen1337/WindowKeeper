@@ -4,6 +4,7 @@ use super::icons::Icons;
 use super::theme::{self, palette, Palette};
 use crate::config::{SettingsEdit, WATCH_MINUTES_MAX};
 use crate::icon;
+use crate::launcher::is_launchable_exe;
 use crate::layout::Entry;
 use crate::matching::Identity;
 use crate::ui_model::{
@@ -405,7 +406,11 @@ impl View {
                             ui.label(semibold("WindowKeeper läuft", 18.0));
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(status_sentence(s.watching)).color(p.weak),
+                                    RichText::new(status_sentence(
+                                        s.watching,
+                                        s.settings.watch_always,
+                                    ))
+                                    .color(p.weak),
                                 )
                                 .wrap(),
                             );
@@ -422,6 +427,15 @@ impl View {
                         "Mit Windows starten",
                         on_off(s.autostart).into(),
                         if s.autostart { p.ok } else { p.weak },
+                    ),
+                    (
+                        "Apps beim Start",
+                        on_off(s.settings.launch_on_start).into(),
+                        if s.settings.launch_on_start {
+                            p.ok
+                        } else {
+                            p.weak
+                        },
                     ),
                 ];
                 let per_row = if ui.available_width() >= 600.0 { 4 } else { 2 };
@@ -508,9 +522,9 @@ impl View {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(
-                                    "Sobald Programme geöffnet sind, merkt sich WindowKeeper ihre \
-                                     Position automatisch. Über „Layout speichern“ in der \
-                                     Übersicht geht es auch sofort.",
+                                    "Klicke in der Übersicht oder im Tray-Menü auf \
+                                     „Layout speichern“, um die aktuellen Fensterpositionen \
+                                     als festen Stand zu sichern.",
                                 )
                                 .color(p.weak),
                             )
@@ -637,6 +651,24 @@ impl View {
                 {
                     self.confirm_delete = Some(e.identity.clone());
                 }
+                if is_launchable_exe(&e.identity.exe_path) {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_enabled_ui(!ignored, |ui| {
+                            let mut launch = e.launch;
+                            if toggle(ui, p, &mut launch)
+                                .on_hover_text(
+                                    "Startet diese App beim Start von WindowKeeper automatisch, \
+                                     wenn „Gespeicherte Apps beim Start öffnen“ aktiv ist.",
+                                )
+                                .changed()
+                            {
+                                self.bridge
+                                    .send(UiCommand::SetLaunch(e.identity.clone(), launch));
+                            }
+                            ui.label(RichText::new("Mitstarten").color(text_color));
+                        });
+                    });
+                }
             });
         });
     }
@@ -703,6 +735,18 @@ impl View {
                     setting_row(
                         ui,
                         p,
+                        "Gespeicherte Apps beim Start öffnen",
+                        "Startet beim Start von WindowKeeper alle nicht ignorierten Apps aus \
+                         dem gespeicherten Layout, die noch nicht laufen (pro App in „Fenster“ \
+                         abwählbar).",
+                        |ui| {
+                            toggle(ui, p, &mut self.edit.launch_on_start);
+                        },
+                    );
+                    separator(ui);
+                    setting_row(
+                        ui,
+                        p,
                         "Beim Start nach Updates suchen",
                         "Höchstens einmal pro Tag. Installiert wird nur nach Rückfrage.",
                         |ui| {
@@ -715,11 +759,23 @@ impl View {
                     setting_row(
                         ui,
                         p,
-                        "Beobachtung später Fenster",
-                        "So lange nach dem Start werden spät erscheinende Fenster platziert \
-                         (0 = aus). Gilt ab dem nächsten Start.",
+                        "Neue Fenster dauerhaft beobachten",
+                        "Platziert gespeicherte Apps jedes Mal automatisch, wenn sie geöffnet \
+                         werden – nicht nur direkt nach dem Start.",
                         |ui| {
-                            ui.add(
+                            toggle(ui, p, &mut self.edit.watch_always);
+                        },
+                    );
+                    separator(ui);
+                    setting_row(
+                        ui,
+                        p,
+                        "Beobachtung später Fenster",
+                        "Nur aktiv, wenn dauerhafte Beobachtung aus ist: so lange nach dem Start \
+                         werden spät erscheinende Fenster platziert (0 = aus).",
+                        |ui| {
+                            ui.add_enabled(
+                                !self.edit.watch_always,
                                 egui::DragValue::new(&mut self.edit.restore_watch_minutes)
                                     .range(0..=WATCH_MINUTES_MAX)
                                     .speed(1)

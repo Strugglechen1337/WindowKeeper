@@ -8,6 +8,7 @@ pub mod config;
 pub mod filter;
 pub mod geometry;
 pub mod icon;
+pub mod launcher;
 pub mod layout;
 pub mod logger;
 pub mod matching;

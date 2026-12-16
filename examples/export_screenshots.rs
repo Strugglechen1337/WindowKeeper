@@ -63,6 +63,7 @@ fn demo_bridge() -> Arc<Bridge> {
             monitor: monitor.clone(),
         },
         ignored,
+        launch: true,
     };
     let entries = vec![
         entry(
@@ -97,6 +98,8 @@ fn demo_bridge() -> Arc<Bridge> {
     let bridge = Bridge::new(|| {});
     bridge.update(|s| {
         s.settings = SettingsEdit {
+            launch_on_start: true,
+            watch_always: true,
             restore_watch_minutes: 10,
             check_updates_on_start: true,
         };

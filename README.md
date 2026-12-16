@@ -44,13 +44,13 @@ Dunkel und hell werden automatisch nach der Windows-Einstellung gewählt. *(Beis
 - **Portabel:** eine einzelne `WindowKeeper.exe`, Daten im Ordner `data/` daneben.
 - **Tray-App mit Autostart** (optional, per Schalter; schreibt nur `HKCU\...\Run`).
 - **Layout bewusst speichern:** Du legst mit *Layout jetzt speichern* fest, welcher Stand gilt. Es gibt kein automatisches Speichern, das einen guten Stand überschreiben könnte.
-- **Automatisch wiederherstellen** beim Start/Login mit dem zuletzt gespeicherten Layout. **Späte Fenster**, die erst nach einigen Minuten erscheinen (Standard: 10), werden ebenfalls platziert, und Apps, die ihr Fenster danach selbst wieder verschieben, werden mehrfach nachgeführt.
-- Fenster werden über *Pfad der EXE + Fensterklasse* erkannt, bei generischen Klassen oder mehrdeutigen Treffern zusätzlich über den Titel.
+- **Automatisch wiederherstellen & optional Apps starten** beim Start/Login mit dem zuletzt gespeicherten Layout. Nicht laufende Apps aus dem Layout können automatisch zeitversetzt gestartet werden (global in den Einstellungen und pro Fenster unter *Fenster* schaltbar; System-Hosts wie `explorer.exe` oder `ApplicationFrameHost.exe` werden übersprungen).
+- **Dauerhafte Beobachtung (optional, standardmäßig an):** Auch später am Tag geöffnete Fenster werden automatisch an ihren gespeicherten Platz gesetzt – inkl. Nachführung, falls Apps sich nach dem Start selbst verschieben.
+- Fenster werden über *Pfad der EXE + Fensterklasse* erkannt (inkl. Normalisierung für Versions-Ordner wie `app-1.0.x` oder `WindowsApps`), bei generischen Klassen oder mehrdeutigen Treffern zusätzlich über den Titel.
 - **Multi-Monitor und Per-Monitor-DPI v2.** Fehlt der gespeicherte Monitor (z. B. Display abgesteckt), landet das Fenster vollständig sichtbar im Arbeitsbereich des Hauptmonitors.
 - **Übersicht (GUI)** auf Deutsch im Windows-11-Stil, hell/dunkel automatisch.
 - **Selbst-Updater** über GitHub Releases mit Pflicht-SHA256-Prüfung; installiert nie ohne Rückfrage.
 - Ignoriert werden Tool-Fenster, verdeckte („cloaked“) Fenster, UWP-Geisterfenster, hängende oder unsichtbare Fenster sowie WindowKeeper selbst.
-- Es werden **keine Programme gestartet** – WindowKeeper positioniert nur Fenster, die bereits laufen.
 
 ## Download und Installation
 
@@ -108,7 +108,9 @@ Nichts wird unter `%APPDATA%` abgelegt. Ist der EXE-Ordner nicht beschreibbar, w
 ### Einstellungen (`data/config.toml`)
 
 ```toml
-restore_watch_minutes = 10    # so lange werden spät erscheinende Fenster platziert (0 = aus)
+launch_on_start = true        # gespeicherte Apps beim Start automatisch öffnen
+watch_always = true           # neu öffnende Fenster dauerhaft beobachten
+restore_watch_minutes = 10    # falls watch_always = false: Beobachtungsdauer nach Start (0 = aus)
 check_updates_on_start = true # beim Start höchstens einmal täglich nach Updates suchen
 last_update_check = 0         # wird automatisch gepflegt
 first_run_done = false        # wird automatisch gepflegt
