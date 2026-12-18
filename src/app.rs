@@ -45,7 +45,7 @@ const TIMER_SCAN: usize = 8;
 
 /// Re-check delays (ms) after a restore: apps like Teams, Outlook or Edge
 /// often move their window again after it appeared.
-const VERIFY_DELAYS_MS: [u64; 4] = [1500, 3000, 6000, 12000];
+const VERIFY_DELAYS_MS: [u64; 5] = [1500, 3000, 6000, 12000, 20000];
 
 const ID_OPEN: usize = 1000;
 const ID_SAVE: usize = 1001;
