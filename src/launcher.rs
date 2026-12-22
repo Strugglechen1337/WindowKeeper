@@ -9,7 +9,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// System/shell hosts that should never be launched directly as standalone apps.
+/// System/shell hosts and admin tools that should never be launched at startup.
+/// They are only open by chance when the layout is saved.
 const NON_LAUNCHABLE: &[&str] = &[
     "applicationframehost.exe",
     "explorer.exe",
@@ -18,6 +19,14 @@ const NON_LAUNCHABLE: &[&str] = &[
     "startmenuexperiencehost.exe",
     "lockapp.exe",
     "textinputhost.exe",
+    "taskmgr.exe",
+    "mmc.exe",
+    "regedit.exe",
+    "perfmon.exe",
+    "resmon.exe",
+    "msconfig.exe",
+    "msiexec.exe",
+    "systemsettings.exe",
     "windowkeeper.exe",
     "windowkeeper-arm64.exe",
 ];
@@ -372,6 +381,8 @@ mod tests {
         assert!(!is_launchable_exe(
             r"C:\Windows\System32\ApplicationFrameHost.exe"
         ));
+        assert!(!is_launchable_exe(r"C:\Windows\System32\Taskmgr.exe"));
+        assert!(!is_launchable_exe(r"C:\Windows\System32\mmc.exe"));
         assert!(!is_launchable_exe(r"C:\Tools\WindowKeeper.exe"));
         assert!(!is_launchable_exe(""));
         assert!(is_launchable_exe(
