@@ -5,7 +5,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::process::Command;
+use std::time::{Duration, Instant};
 
 pub const REPO: &str = "Strugglechen1337/WindowKeeper";
 const MAX_DOWNLOAD: u64 = 200 * 1024 * 1024;
@@ -282,6 +283,53 @@ pub fn swap_in(current: &Path, new_file: &Path) -> Result<PathBuf, String> {
     Ok(old)
 }
 
+/// Undo [`swap_in`] because the new EXE is of no use.
+fn swap_back(current: &Path) -> Result<(), String> {
+    // Out of the way first: a file being scanned can be moved, but not replaced.
+    let new = new_path(current);
+    let _ = std::fs::rename(current, &new);
+    crate::paths::retry(10, || std::fs::rename(old_path(current), current), |_| true)
+        .map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(&new);
+    Ok(())
+}
+
+/// Replace the running `exe` by `new_file` and start it with `args`. If it does
+/// not start or ends within `watch` (e.g. blocked by a company policy or a virus
+/// scanner), the current version is put back.
+pub fn install(exe: &Path, new_file: &Path, args: &[&str], watch: Duration) -> Result<(), String> {
+    swap_in(exe, new_file)?;
+    let Err(why) = start_and_watch(exe, args, watch) else {
+        return Ok(());
+    };
+    Err(match swap_back(exe) {
+        Ok(()) => format!("Die neue Version startet nicht ({why}). Die bisherige bleibt aktiv."),
+        Err(e) => format!(
+            "Die neue Version startet nicht ({why}), und die bisherige ließ sich nicht \
+             zurücklegen ({e}). Sie liegt als {} im Programmordner.",
+            old_path(exe)
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+        ),
+    })
+}
+
+fn start_and_watch(exe: &Path, args: &[&str], watch: Duration) -> Result<(), String> {
+    let mut child = Command::new(exe)
+        .args(args)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let start = Instant::now();
+    while start.elapsed() < watch {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!("sofort beendet, {status}"));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
 /// Remove a leftover `*.old` file from a previous update. Returns true if
 /// nothing is left over.
 pub fn cleanup_old(current: &Path) -> bool {
@@ -386,6 +434,35 @@ mod tests {
         assert!(evaluate_for(&sums, "0.1.0", "windowkeeper")
             .unwrap()
             .is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn new_version_that_does_not_start_is_taken_back() {
+        let dir = std::env::temp_dir().join(format!("wk-inst-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("WindowKeeper.exe");
+        let new = new_path(&exe);
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        // Cannot be started at all, and ends right away.
+        let bad: [Vec<u8>; 2] = [
+            b"no program".to_vec(),
+            std::fs::read(system.join("hostname.exe")).unwrap(),
+        ];
+        for content in bad {
+            std::fs::write(&exe, b"current").unwrap();
+            std::fs::write(&new, content).unwrap();
+            let e = install(&exe, &new, &["--restarted"], Duration::from_secs(5)).unwrap_err();
+            assert!(e.contains("bleibt aktiv"), "{e}");
+            assert_eq!(std::fs::read(&exe).unwrap(), b"current");
+            assert!(!old_path(&exe).exists());
+        }
+        // The new file is gone already, e.g. in quarantine.
+        std::fs::write(old_path(&exe), b"current").unwrap();
+        std::fs::remove_file(&exe).unwrap();
+        swap_back(&exe).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"current");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

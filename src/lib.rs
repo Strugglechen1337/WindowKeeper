@@ -13,6 +13,7 @@ pub mod layout;
 pub mod layouts;
 pub mod logger;
 pub mod matching;
+pub mod monitors;
 pub mod paths;
 pub mod state;
 pub mod tray_event;

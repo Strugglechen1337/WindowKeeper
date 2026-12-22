@@ -136,7 +136,7 @@ fn run_window(bridge: Arc<Bridge>) -> Result<(), String> {
     let viewport = egui::ViewportBuilder::default()
         .with_title(APP_NAME)
         .with_inner_size([900.0, 640.0])
-        .with_min_inner_size([660.0, 460.0])
+        .with_min_inner_size(view::MIN_SIZE)
         .with_icon(egui::IconData {
             rgba: ico,
             width: icon::SIZE,

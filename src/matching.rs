@@ -113,6 +113,9 @@ pub enum Claim {
     /// Finally assigned (or finally without an entry): never changes and
     /// blocks its entry for other windows.
     Settled(Option<usize>),
+    /// Holds this entry but cannot be seen right now (in the tray, on another
+    /// desktop). Only a window that fits better may take the entry over.
+    Hidden(usize),
 }
 
 /// A soft claim is only given up for an entry that fits better than this.
@@ -129,7 +132,7 @@ pub fn match_windows(saved: &[Identity], live: &[Identity]) -> Vec<Option<usize>
 }
 
 /// [`match_windows`] that respects existing assignments (`claims[i]` belongs
-/// to `live[i]`).
+/// to `live[i]`). Hidden windows have to come last.
 pub fn match_windows_claimed(
     saved: &[Identity],
     live: &[Identity],
@@ -153,10 +156,15 @@ pub fn match_windows_claimed(
                 continue;
             }
             let st = norm_title(&s.title);
-            let mine = claim == Claim::Soft(si);
+            let hidden = claim == Claim::Hidden(si);
+            if matches!(claim, Claim::Hidden(_)) && !hidden {
+                continue;
+            }
+            let mine = hidden || claim == Claim::Soft(si);
             let bonus = if mine { SOFT_CLAIM_BONUS } else { 0 };
             if st == lt {
-                pairs.push((2, bonus, li, si));
+                // With the same title the window that can be seen wins.
+                pairs.push((2, if hidden { 0 } else { bonus }, li, si));
             } else if mine || !is_generic_class(&l.class_name) {
                 pairs.push((1, similarity(&lt, &st) + bonus, li, si));
             }
@@ -337,6 +345,41 @@ mod tests {
         assert_eq!(
             match_windows_claimed(&saved, &live, &[Claim::Settled(None), Claim::Free]),
             vec![None, Some(0)]
+        );
+    }
+
+    #[test]
+    fn other_windows_do_not_take_the_entry_of_a_hidden_one() {
+        let teams = |t: &str| id("ms-teams.exe", "TeamsWebView", t);
+        let saved = [teams("Chat | Microsoft Teams")];
+        let plan = |new: &str, hidden: &str| {
+            let live = [teams(new), teams(hidden)];
+            match_windows_claimed(&saved, &live, &[Claim::Free, Claim::Hidden(0)])[0]
+        };
+        // The main window is in the tray, a meeting opens.
+        assert_eq!(
+            plan("Meeting | Microsoft Teams", "Chat | Microsoft Teams"),
+            None
+        );
+        assert_eq!(
+            plan("Meeting | Microsoft Teams", "Kalender | Microsoft Teams"),
+            None
+        );
+        // The app made a new main window and only hid the old one or a splash.
+        assert_eq!(
+            plan("Chat | Microsoft Teams", "Chat | Microsoft Teams"),
+            Some(0)
+        );
+        assert_eq!(plan("Chat | Microsoft Teams (2)", "Teams"), Some(0));
+        // A hidden window blocks nothing but its own entry.
+        let saved = [teams("A"), teams("B")];
+        assert_eq!(
+            match_windows_claimed(
+                &saved,
+                &[teams("C"), teams("B")],
+                &[Claim::Free, Claim::Hidden(0)]
+            ),
+            vec![Some(1), Some(0)]
         );
     }
 

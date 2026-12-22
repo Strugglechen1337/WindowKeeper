@@ -2,7 +2,7 @@
 
 use crate::filter::{should_track, WindowFacts};
 use crate::geometry::{
-    monitor_for_rect, resolve, MonitorDesc, MonitorRef, Placement, Rect, ShowState,
+    monitor_for_rect, resolve, resolve_back, MonitorDesc, MonitorRef, Placement, Rect, ShowState,
 };
 use crate::layout::Entry;
 use crate::matching::Identity;
@@ -10,10 +10,10 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::time::Duration;
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, SetLastError, BOOL, ERROR_ACCESS_DENIED,
-    ERROR_INVALID_WINDOW_HANDLE, FILETIME, HWND, LPARAM, RECT, WIN32_ERROR, WPARAM,
+    ERROR_INVALID_WINDOW_HANDLE, FILETIME, HANDLE, HWND, LPARAM, RECT, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
@@ -26,7 +26,8 @@ use windows::Win32::Storage::Packaging::Appx::{
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
-use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+use windows::Win32::System::Power::{RegisterPowerSettingNotification, POWERBROADCAST_SETTING};
+use windows::Win32::System::SystemInformation::{GetSystemTimeAsFileTime, GetTickCount};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -35,13 +36,15 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     MDT_EFFECTIVE_DPI,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongW,
-    GetWindowPlacement, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow,
-    IsIconic, IsWindow, IsWindowVisible, IsZoomed, SendMessageTimeoutW, SetWindowPlacement,
-    SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, SET_WINDOW_POS_FLAGS,
-    SMTO_ABORTIFHUNG, SMTO_BLOCK, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
-    SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WINDOWPLACEMENT,
+    EnumWindows, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetShellWindow, GetWindow,
+    GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+    IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed, SendMessageTimeoutW,
+    SetWindowPlacement, SetWindowPos, ShowWindow, DEVICE_NOTIFY_WINDOW_HANDLE, GUITHREADINFO,
+    GUI_INMOVESIZE, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, SET_WINDOW_POS_FLAGS, SMTO_ABORTIFHUNG,
+    SMTO_BLOCK, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SW_SHOWMAXIMIZED,
+    SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WINDOWPLACEMENT,
     WINDOWPLACEMENT_FLAGS, WM_NULL, WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_EX_APPWINDOW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
@@ -140,6 +143,77 @@ pub fn monitors() -> Vec<MonitorDesc> {
         let _ = EnumDisplayMonitors(None, None, Some(cb), LPARAM(&mut v as *mut _ as isize));
     }
     v
+}
+
+/// True if the monitors still are as in `mons`. Much cheaper than [`monitors`].
+pub fn unchanged(mons: &[MonitorDesc]) -> bool {
+    struct Ctx<'a> {
+        mons: &'a [MonitorDesc],
+        found: usize,
+        same: bool,
+    }
+    unsafe extern "system" fn cb(hmon: HMONITOR, _: HDC, _: *mut RECT, lp: LPARAM) -> BOOL {
+        let ctx = &mut *(lp.0 as *mut Ctx);
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        let ok = GetMonitorInfoW(hmon, &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO);
+        let (rect, work) = (
+            to_rect(&mi.monitorInfo.rcMonitor),
+            to_rect(&mi.monitorInfo.rcWork),
+        );
+        let name = from_wide(&mi.szDevice);
+        ctx.found += 1;
+        ctx.same &= ok.as_bool()
+            && ctx
+                .mons
+                .iter()
+                .any(|m| m.rect == rect && m.work == work && m.gdi_name == name);
+        BOOL(1)
+    }
+    let mut ctx = Ctx {
+        mons,
+        found: 0,
+        same: true,
+    };
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    ctx.same && ctx.found == mons.len()
+}
+
+/// `GUID_SESSION_DISPLAY_STATUS`: the screens were turned on or off.
+const SCREENS: GUID = GUID::from_u128(0x2b84c20e_ad23_4ddf_93db_05ffbd7efca5);
+
+/// Have Windows report to `hwnd` when the screens are turned on or off.
+pub fn watch_screens(hwnd: HWND) -> bool {
+    unsafe {
+        RegisterPowerSettingNotification(HANDLE(hwnd.0), &SCREENS, DEVICE_NOTIFY_WINDOW_HANDLE)
+            .is_ok()
+    }
+}
+
+/// Read such a report (`PBT_POWERSETTINGCHANGE`): whether the screens are on.
+///
+/// # Safety
+/// `lp` must be the parameter of that message.
+pub unsafe fn screens_on(lp: LPARAM) -> Option<bool> {
+    let s = (lp.0 as *const POWERBROADCAST_SETTING).as_ref()?;
+    // 0 = off, 1 = on, 2 = dimmed.
+    (s.PowerSetting == SCREENS && s.DataLength >= 1).then_some(s.Data[0] != 0)
+}
+
+/// Time since the last key press or mouse movement.
+pub fn idle_time() -> Duration {
+    let mut info = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    unsafe {
+        if !GetLastInputInfo(&mut info).as_bool() {
+            return Duration::MAX;
+        }
+        Duration::from_millis(GetTickCount().wrapping_sub(info.dwTime).into())
+    }
 }
 
 /// Offset between workspace coordinates (used by WINDOWPLACEMENT) and screen
@@ -257,7 +331,21 @@ fn describe_window(
     cache: &mut HashMap<u32, Option<String>>,
 ) -> Option<Entry> {
     let t = track(hwnd)?;
-    let exe = process_path(t.pid, cache)?;
+    let exe_path = process_path(t.pid, cache)?;
+    let placement = current_placement(&t, mons)?;
+    Some(Entry {
+        identity: Identity {
+            exe_path,
+            class_name: t.facts.class_name,
+            title: t.facts.title,
+        },
+        placement,
+        ignored: false,
+        launch: true,
+    })
+}
+
+fn current_placement(t: &Tracked, mons: &[MonitorDesc]) -> Option<Placement> {
     let wp = &t.placement;
     let state = if wp.showCmd == SW_SHOWMINIMIZED.0 as u32 {
         ShowState::Minimized
@@ -280,21 +368,46 @@ fn describe_window(
         rect
     };
     let mon = monitor_for_rect(&probe, mons)?;
-    Some(Entry {
-        identity: Identity {
-            exe_path: exe,
-            class_name: t.facts.class_name,
-            title: t.facts.title,
-        },
-        placement: Placement {
-            state,
-            restore_maximized: state == ShowState::Minimized
-                && wp.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0,
-            rect,
-            monitor: MonitorRef::from_desc(mon),
-        },
-        ignored: false,
-        launch: true,
+    Some(Placement {
+        state,
+        restore_maximized: state == ShowState::Minimized
+            && wp.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0,
+        rect,
+        monitor: MonitorRef::from_desc(mon),
+    })
+}
+
+/// Where a tracked window is right now.
+pub fn placement(id: isize, mons: &[MonitorDesc]) -> Option<Placement> {
+    current_placement(&track(hwnd_from(id))?, mons)
+}
+
+/// Where all tracked windows are. Cheaper than [`enumerate`], because it does
+/// not look at their programs.
+pub fn placements(mons: &[MonitorDesc]) -> Vec<(isize, Placement)> {
+    visible_windows()
+        .into_iter()
+        .filter_map(|id| Some((id, placement(id, mons)?)))
+        .collect()
+}
+
+/// Program, class and title of any existing window, even if it is hidden.
+pub fn identity(id: isize) -> Option<Identity> {
+    let hwnd = hwnd_from(id);
+    let mut pid = 0u32;
+    let mut class = [0u16; 256];
+    let mut title = [0u16; 512];
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || GetClassNameW(hwnd, &mut class) == 0 {
+            return None;
+        }
+        GetWindowTextW(hwnd, &mut title);
+    }
+    Some(Identity {
+        exe_path: process_path(pid, &mut HashMap::new())?,
+        class_name: from_wide(&class),
+        title: from_wide(&title),
     })
 }
 
@@ -303,9 +416,7 @@ pub fn is_tracked(id: isize) -> bool {
     track(hwnd_from(id)).is_some()
 }
 
-/// Tracked windows except those for which `known` is true. Much cheaper than
-/// [`enumerate`], because known windows are skipped right away.
-pub fn new_windows(known: impl Fn(isize) -> bool) -> Vec<isize> {
+fn visible_windows() -> Vec<isize> {
     unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
         let v = &mut *(lp.0 as *mut Vec<isize>);
         if IsWindowVisible(hwnd).as_bool() {
@@ -317,6 +428,13 @@ pub fn new_windows(known: impl Fn(isize) -> bool) -> Vec<isize> {
     unsafe {
         let _ = EnumWindows(Some(cb), LPARAM(&mut v as *mut _ as isize));
     }
+    v
+}
+
+/// Tracked windows except those for which `known` is true. Much cheaper than
+/// [`enumerate`], because known windows are skipped right away.
+pub fn new_windows(known: impl Fn(isize) -> bool) -> Vec<isize> {
+    let mut v = visible_windows();
     v.retain(|&id| !known(id) && is_tracked(id));
     v
 }
@@ -535,13 +653,8 @@ pub fn is_full_screen(id: isize, mons: &[MonitorDesc]) -> bool {
         let r = to_rect(&r);
         // Maximized windows without a title bar only cover monitors without a taskbar.
         let zoomed = IsZoomed(hwnd).as_bool();
-        mons.iter().any(|m| {
-            let covers = r.x <= m.rect.x
-                && r.y <= m.rect.y
-                && r.x + r.w >= m.rect.x + m.rect.w
-                && r.y + r.h >= m.rect.y + m.rect.h;
-            covers && !(zoomed && m.work == m.rect)
-        })
+        mons.iter()
+            .any(|m| r.covers(&m.rect) && !(zoomed && m.work == m.rect))
     }
 }
 
@@ -566,12 +679,19 @@ fn set_placement(hwnd: HWND, rect: &Rect, off: (i32, i32), cmd: i32, flags: u32)
     unsafe { SetWindowPlacement(hwnd, &wp).is_ok() }
 }
 
-/// True if the window already is where `p` would put it.
-pub fn is_applied(id: isize, p: &Placement, mons: &[MonitorDesc]) -> bool {
-    let Some(res) = resolve(p, mons) else {
-        return true;
-    };
-    is_at(hwnd_from(id), p, &res.rect, mons)
+/// Rectangle for a placement. `back`: the window was there a moment ago, so it
+/// goes exactly there again.
+fn target(p: &Placement, mons: &[MonitorDesc], back: bool) -> Option<Rect> {
+    if back {
+        resolve_back(p, mons)
+    } else {
+        resolve(p, mons).map(|r| r.rect)
+    }
+}
+
+/// True if the window already is where [`apply`] would put it.
+pub fn is_applied(id: isize, p: &Placement, mons: &[MonitorDesc], back: bool) -> bool {
+    target(p, mons, back).is_none_or(|rect| is_at(hwnd_from(id), p, &rect, mons))
 }
 
 fn is_at(hwnd: HWND, p: &Placement, rect: &Rect, mons: &[MonitorDesc]) -> bool {
@@ -612,7 +732,8 @@ fn is_at(hwnd: HWND, p: &Placement, rect: &Rect, mons: &[MonitorDesc]) -> bool {
 pub enum Applied {
     /// Moved successfully or already in place.
     Done,
-    /// The app does not react right now (still loading); try again later.
+    /// The app does not react right now (still loading), or the user is dragging
+    /// the window; try again later.
     Busy,
     Failed,
 }
@@ -644,19 +765,32 @@ fn responds(hwnd: HWND) -> bool {
     }
 }
 
-/// Apply a saved placement to a window.
-pub fn apply(id: isize, p: &Placement, mons: &[MonitorDesc]) -> Applied {
-    let Some(res) = resolve(p, mons) else {
+/// True while the user is moving or resizing the window.
+fn is_dragged(hwnd: HWND) -> bool {
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        GetGUIThreadInfo(GetWindowThreadProcessId(hwnd, None), &mut info).is_ok()
+            && info.flags.0 & GUI_INMOVESIZE.0 != 0
+            && info.hwndMoveSize == hwnd
+    }
+}
+
+/// Apply a placement to a window (for `back` see [`target`]).
+pub fn apply(id: isize, p: &Placement, mons: &[MonitorDesc], back: bool) -> Applied {
+    let Some(rect) = target(p, mons, back) else {
         return Applied::Failed;
     };
     let hwnd = hwnd_from(id);
-    if is_at(hwnd, p, &res.rect, mons) {
+    if is_at(hwnd, p, &rect, mons) {
         return Applied::Done;
     }
-    if !responds(hwnd) {
+    if !responds(hwnd) || is_dragged(hwnd) {
         return Applied::Busy;
     }
-    if move_window(hwnd, p, &res.rect, mons) {
+    if move_window(hwnd, p, &rect, mons) {
         Applied::Done
     } else {
         Applied::Failed
@@ -703,5 +837,28 @@ fn move_window(hwnd: HWND, p: &Placement, rect: &Rect, mons: &[MonitorDesc]) -> 
                 set_placement(hwnd, rect, off, SW_SHOWMINNOACTIVE.0, flags)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_about_the_screens() {
+        let on = |guid: GUID, state: u8| {
+            let s = POWERBROADCAST_SETTING {
+                PowerSetting: guid,
+                DataLength: 4,
+                Data: [state],
+            };
+            unsafe { screens_on(LPARAM(&s as *const _ as isize)) }
+        };
+        assert_eq!(
+            [0, 1, 2].map(|state| on(SCREENS, state)),
+            [Some(false), Some(true), Some(true)]
+        );
+        assert_eq!(on(GUID::zeroed(), 0), None);
+        assert_eq!(unsafe { screens_on(LPARAM(0)) }, None);
     }
 }

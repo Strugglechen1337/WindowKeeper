@@ -96,18 +96,21 @@ impl Config {
 
     /// Load the config; a missing file yields defaults. A broken file is
     /// moved aside (`.bad`) and defaults are used. The bool tells whether the
-    /// file was broken.
-    pub fn load_or_default(path: &Path) -> (Config, bool) {
-        match std::fs::read_to_string(path) {
-            Ok(text) => match Config::from_toml(&text) {
-                Ok(c) => (c, false),
-                Err(_) => {
-                    let _ = std::fs::rename(path, path.with_extension("toml.bad"));
-                    (Config::default(), true)
-                }
-            },
-            Err(_) => (Config::default(), false),
-        }
+    /// file was broken. Fails if there is a file that cannot be read.
+    pub fn load(path: &Path) -> io::Result<(Config, bool)> {
+        let config = match crate::paths::read_patiently(path) {
+            Ok(None) => return Ok((Config::default(), false)),
+            Ok(Some(text)) => Config::from_toml(&text).ok(),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => None,
+            Err(e) => return Err(e),
+        };
+        Ok(match config {
+            Some(c) => (c, false),
+            None => {
+                crate::paths::set_aside(path);
+                (Config::default(), true)
+            }
+        })
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
@@ -156,16 +159,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wk-cfg-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("config.toml");
-        assert_eq!(Config::load_or_default(&p), (Config::default(), false));
-        std::fs::write(&p, "restore_watch_minutes = [").unwrap();
-        assert_eq!(Config::load_or_default(&p), (Config::default(), true));
-        assert!(dir.join("config.toml.bad").exists());
+        assert_eq!(Config::load(&p).unwrap(), (Config::default(), false));
+        for broken in [&b"restore_watch_minutes = ["[..], &b"\xff\xfe\x00"[..]] {
+            std::fs::write(&p, broken).unwrap();
+            assert_eq!(Config::load(&p).unwrap(), (Config::default(), true));
+            assert!(!p.exists() && dir.join("config.toml.bad").exists());
+        }
         let c = Config {
             restore_watch_minutes: 7,
             ..Config::default()
         };
         c.save(&p).unwrap();
-        assert_eq!(Config::load_or_default(&p).0, c);
+        assert_eq!(Config::load(&p).unwrap(), (c, false));
         std::fs::remove_dir_all(&dir).ok();
     }
 

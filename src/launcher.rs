@@ -29,6 +29,22 @@ const NON_LAUNCHABLE: &[&str] = &[
     "systemsettings.exe",
     "windowkeeper.exe",
     "windowkeeper-arm64.exe",
+    // Only useful with the file, script or session they were started with.
+    "rundll32.exe",
+    "dllhost.exe",
+    "conhost.exe",
+    "openwith.exe",
+    "mshta.exe",
+    "wscript.exe",
+    "cscript.exe",
+    "java.exe",
+    "javaw.exe",
+    "python.exe",
+    "pythonw.exe",
+    "msedgewebview2.exe",
+    "msrdc.exe",
+    "wfica32.exe",
+    "cdviewer.exe",
 ];
 
 /// Resolved launch method for a saved application.
@@ -393,6 +409,8 @@ mod tests {
         ));
         assert!(!is_launchable_exe(r"C:\Windows\System32\Taskmgr.exe"));
         assert!(!is_launchable_exe(r"C:\Windows\System32\mmc.exe"));
+        assert!(!is_launchable_exe(r"C:\Windows\System32\rundll32.exe"));
+        assert!(!is_launchable_exe(r"C:\Program Files\Java\bin\javaw.exe"));
         assert!(!is_launchable_exe(r"C:\Tools\WindowKeeper.exe"));
         assert!(!is_launchable_exe(""));
         assert!(is_launchable_exe(

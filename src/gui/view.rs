@@ -7,7 +7,7 @@ use crate::geometry::{self, ShowState};
 use crate::icon;
 use crate::launcher::is_launchable_exe;
 use crate::layout::{Entry, EntryRef};
-use crate::layouts::{name_is_usable, MAX_LAYOUTS, MAX_NAME};
+use crate::layouts::{free_name, name_is_usable, MAX_LAYOUTS, MAX_NAME};
 use crate::ui_model::{
     entries_text, exe_file_name, layout_preview, matches_filter, monitor_name, position_text,
     short_monitor_name, state_label, status_sentence, undo_label, Bridge, Snapshot, UiCommand,
@@ -21,6 +21,9 @@ use eframe::egui::{
 use std::sync::Arc;
 
 const REPO_URL: &str = "https://github.com/Strugglechen1337/WindowKeeper";
+
+/// Smallest size of the window. Everything has to fit into its width.
+pub const MIN_SIZE: [f32; 2] = [660.0, 460.0];
 
 /// Titles listed per kind before cleaning up.
 const CLEAN_UP_LINES: usize = 5;
@@ -82,6 +85,8 @@ pub struct View {
     search: String,
     confirm_delete: Option<EntryRef>,
     layout_edit: Option<LayoutEdit>,
+    /// Asking whether to replace a layout that belongs to other monitors.
+    confirm_save: bool,
     /// The clean-up panel is open.
     clean_up: bool,
     /// Settings as edited in the UI / last sent / last seen from the tray.
@@ -128,6 +133,7 @@ impl View {
             search: String::new(),
             confirm_delete: None,
             layout_edit: None,
+            confirm_save: false,
             clean_up: false,
             edit: settings,
             last_sent: settings,
@@ -164,8 +170,9 @@ impl View {
         if v != self.snap_version {
             let new = self.bridge.snapshot();
             if new.active != self.snap.active || new.entries != self.snap.entries {
-                // The list in the clean-up panel is out of date.
+                // The list in the clean-up panel and the question are out of date.
                 self.clean_up = false;
+                self.confirm_save = false;
             }
             self.snap = new;
             self.snap_version = v;
@@ -444,11 +451,11 @@ fn icon_button(ui: &mut Ui, glyph: Option<char>, text: &str) -> egui::Response {
         Some(g) => Button::new(RichText::new(g).font(FontId::new(15.0, theme::icons_family()))),
         None => Button::new(text),
     };
-    ui.scope(|ui| {
-        ui.spacing_mut().button_padding = vec2(8.0, 4.0);
-        ui.add(button.min_size(vec2(34.0, 30.0)))
-    })
-    .inner
+    // Not in a scope of its own: that would not move to the next line in a row.
+    let padding = std::mem::replace(&mut ui.spacing_mut().button_padding, vec2(8.0, 4.0));
+    let response = ui.add(button.min_size(vec2(34.0, 30.0)));
+    ui.spacing_mut().button_padding = padding;
+    response
 }
 
 /// One settings line: title + description on the left, control on the right.
@@ -639,6 +646,31 @@ impl View {
         }
     }
 
+    /// Asks before saving replaces a layout that belongs to other monitors.
+    /// Returns whether the question is still open.
+    fn save_question(&self, ui: &mut Ui, p: &Palette) -> bool {
+        let s = &self.snap;
+        let name = s.layouts.get(s.active).map_or("", String::as_str);
+        let new = free_name(&s.layouts, s.monitors.len());
+        ui.label(format!("„{name}“ gehört zu anderen Monitoren."));
+        let own = primary_button(ui, p, "Neues Layout anlegen", true);
+        let own = own.on_hover_text(format!(
+            "Speichert die Fenster als „{new}“. „{name}“ bleibt, wie es ist."
+        ));
+        let replace = Button::new(RichText::new("Überschreiben").color(p.danger))
+            .stroke(Stroke::new(1.0, p.danger))
+            .min_size(vec2(0.0, 34.0));
+        if own.clicked() {
+            self.bridge.send(UiCommand::AddLayout(new));
+        } else if ui.add(replace).clicked() {
+            self.bridge.send(UiCommand::SaveLayout);
+        } else {
+            let cancel = secondary_button(ui, "Abbrechen", true).clicked();
+            return !cancel && !ui.input(|i| i.key_pressed(egui::Key::Escape));
+        }
+        false
+    }
+
     /// Preview of the saved layout with the buttons to save and restore it.
     fn layout_card(&mut self, ui: &mut Ui, p: &Palette) {
         self.layout_list(ui, p);
@@ -660,9 +692,17 @@ impl View {
             self.layout_map(ui, p);
         }
         ui.add_space(6.0);
+        let mut asking = self.confirm_save && s.foreign;
         ui.horizontal_wrapped(|ui| {
+            if asking {
+                asking = self.save_question(ui, p);
+                return;
+            }
             if primary_button(ui, p, "Layout speichern", true).clicked() {
-                self.bridge.send(UiCommand::SaveLayout);
+                asking = s.foreign;
+                if !asking {
+                    self.bridge.send(UiCommand::SaveLayout);
+                }
             }
             let r = secondary_button(ui, "Layout wiederherstellen", s.restorable_count() > 0);
             let r = r.on_disabled_hover_text(if empty {
@@ -699,6 +739,7 @@ impl View {
                 .color(p.text),
             );
         }
+        self.confirm_save = asking;
     }
 
     /// The attached monitors to scale with the saved windows on them.
@@ -1184,7 +1225,8 @@ impl View {
                         p,
                         "Auf Monitorwechsel reagieren",
                         "Ordnet die Fenster beim An- und Abdocken neu an und wählt dafür das \
-                         Layout, das mit diesen Monitoren gespeichert wurde.",
+                         Layout, das mit diesen Monitoren gespeichert wurde. Nach dem Standby \
+                         kommen sie dorthin zurück, wo sie waren.",
                         |ui| {
                             toggle(ui, p, &mut self.edit.follow_monitors);
                         },
@@ -1244,7 +1286,7 @@ impl View {
                         .wrap(),
                     );
                     ui.add_space(8.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("GitHub").color(p.weak));
                         if ui.link(REPO_URL).clicked() {
                             super::open_url(REPO_URL);
@@ -1326,5 +1368,219 @@ impl View {
                         ui.label(text);
                     });
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, Pos2, Rect, Shape};
+
+    /// The overview without a window: input goes straight to egui.
+    struct Gui {
+        ctx: egui::Context,
+        view: View,
+        frame: eframe::Frame,
+        bridge: Arc<Bridge>,
+        time: f64,
+        width: f32,
+        texts: Vec<(String, Rect)>,
+    }
+
+    fn monitor(x: i32) -> geometry::MonitorDesc {
+        let rect = geometry::Rect::new(x, 0, 1920, 1080);
+        geometry::MonitorDesc {
+            device_id: format!("M{x}"),
+            gdi_name: format!(r"\\.\DISPLAY{}", x / 1920 + 2),
+            adapter: String::new(),
+            rect,
+            work: rect,
+            dpi: 96,
+            primary: x == 0,
+        }
+    }
+
+    fn collect(shape: &Shape, texts: &mut Vec<(String, Rect)>) {
+        match shape {
+            Shape::Text(t) => {
+                texts.push((t.galley.text().to_string(), t.visual_bounding_rect()));
+            }
+            Shape::Vec(v) => v.iter().for_each(|s| collect(s, texts)),
+            _ => {}
+        }
+    }
+
+    impl Gui {
+        fn new(fill: impl FnOnce(&mut Snapshot)) -> Gui {
+            let bridge = Bridge::new(|| {});
+            bridge.update(fill);
+            let ctx = egui::Context::default();
+            let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+            let mut gui = Gui {
+                view: View::new(&cc, bridge.clone(), |_| {}),
+                ctx,
+                frame: eframe::Frame::_new_kittest(),
+                bridge,
+                time: 0.0,
+                width: 1000.0,
+                texts: Vec::new(),
+            };
+            gui.run(vec![]);
+            gui
+        }
+
+        fn run(&mut self, events: Vec<Event>) {
+            // The layout settles with the second frame.
+            for events in [events, vec![]] {
+                self.time += 0.1;
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.width, 680.0))),
+                    time: Some(self.time),
+                    events,
+                    ..Default::default()
+                };
+                let (view, frame) = (&mut self.view, &mut self.frame);
+                let out = self
+                    .ctx
+                    .run_ui(input, |ui| eframe::App::ui(view, ui, frame));
+                self.texts.clear();
+                for s in &out.shapes {
+                    collect(&s.shape, &mut self.texts);
+                }
+                out.drop_without_applying_deltas();
+            }
+        }
+
+        fn shows(&self, text: &str) -> bool {
+            self.texts.iter().any(|(t, _)| t.contains(text))
+        }
+
+        fn click(&mut self, text: &str) {
+            let found = self.texts.iter().find(|(t, _)| t == text);
+            let pos = found
+                .unwrap_or_else(|| panic!("{text} not in {:?}", self.texts))
+                .1
+                .center();
+            self.run(vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                self.run(vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }]);
+            }
+        }
+    }
+
+    #[test]
+    fn asks_before_replacing_the_layout_of_other_monitors() {
+        let mut g = Gui::new(|s| s.layouts = vec!["Büro".into()]);
+        g.click("Layout speichern");
+        assert_eq!(g.bridge.take_commands(), [UiCommand::SaveLayout]);
+
+        g.bridge.update(|s| {
+            s.foreign = true;
+            s.monitors = [0, 1920].map(monitor).to_vec();
+        });
+        g.click("Layout speichern");
+        assert!(g.shows("„Büro“ gehört zu anderen Monitoren."));
+        g.click("Abbrechen");
+        assert!(g.shows("Layout speichern") && !g.shows("Überschreiben"));
+        assert_eq!(g.bridge.take_commands(), []);
+
+        for (answer, command) in [
+            ("Überschreiben", UiCommand::SaveLayout),
+            (
+                "Neues Layout anlegen",
+                UiCommand::AddLayout("2 Monitore".into()),
+            ),
+        ] {
+            g.click("Layout speichern");
+            g.click(answer);
+            assert_eq!(g.bridge.take_commands(), [command]);
+            assert!(!g.shows(answer));
+        }
+
+        // Docked meanwhile, so there is nothing to ask any more.
+        g.click("Layout speichern");
+        g.bridge.update(|s| s.foreign = false);
+        g.run(vec![]);
+        assert!(!g.shows("Überschreiben"));
+    }
+
+    #[test]
+    fn everything_fits_into_the_smallest_window() {
+        let long = "Bericht ".repeat(30);
+        let entry = |i: i32| {
+            let m = monitor(0);
+            crate::layout::Entry {
+                identity: crate::matching::Identity {
+                    exe_path: format!("C:\\Programme\\{long}\\Programm{i}{}.exe", "x".repeat(80)),
+                    class_name: "X".into(),
+                    title: format!("{i} {long}"),
+                },
+                placement: geometry::Placement {
+                    state: geometry::ShowState::Normal,
+                    restore_maximized: false,
+                    rect: geometry::Rect::new(-1900, 10, 1000, 800),
+                    monitor: geometry::MonitorRef::from_desc(&m),
+                },
+                ignored: i == 2,
+                launch: true,
+            }
+        };
+        let mut g = Gui::new(|s| {
+            s.layouts = (1..MAX_LAYOUTS as i32)
+                .map(|i| format!("Arbeitsplatz {i}{}", "0".repeat(i as usize)))
+                .collect();
+            s.monitors = [-1920, 0, 1920].map(monitor).to_vec();
+            s.entries = (1..5).map(entry).collect();
+            (s.foreign, s.other_monitors) = (true, true);
+            s.undo = Some((crate::layout::Change::CleanUp, false));
+        });
+        let check = |g: &mut Gui, what: &str| {
+            for width in [MIN_SIZE[0], 900.0] {
+                g.width = width;
+                g.run(vec![]);
+                g.run(vec![]);
+                let wide: Vec<_> = g
+                    .texts
+                    .iter()
+                    .filter(|t| t.1.right() > width - 28.0)
+                    .collect();
+                assert!(wide.is_empty(), "{what}, {width}: {wide:?}");
+            }
+        };
+        check(&mut g, "overview");
+        g.view.confirm_save = true;
+        check(&mut g, "question before saving");
+        for edit in [
+            LayoutEdit::New("W".repeat(MAX_NAME)),
+            LayoutEdit::Rename("W".repeat(MAX_NAME)),
+            LayoutEdit::Delete,
+        ] {
+            g.view.layout_edit = Some(edit);
+            check(&mut g, "name of a layout");
+        }
+        for page in ["Fenster", "Einstellungen", "Info"] {
+            g.click(page);
+            check(&mut g, page);
+        }
+    }
+
+    #[test]
+    fn all_pages_open_and_settings_are_sent() {
+        let mut g = Gui::new(|s| s.layouts = vec!["Büro".into()]);
+        for (page, content) in [
+            ("Fenster", "Fenster suchen"),
+            ("Info", "Nach Updates suchen"),
+            ("Einstellungen", "Auf Monitorwechsel reagieren"),
+        ] {
+            g.click(page);
+            assert!(g.shows(content), "{page}: {:?}", g.texts);
+        }
+        assert!(g.shows("Nach dem Standby"));
+        assert_eq!(g.bridge.take_commands(), []);
     }
 }

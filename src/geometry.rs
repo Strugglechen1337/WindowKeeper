@@ -24,6 +24,14 @@ impl Rect {
         self.y + self.h
     }
 
+    /// True if nothing of `other` sticks out.
+    pub fn covers(&self, other: &Rect) -> bool {
+        self.x <= other.x
+            && self.y <= other.y
+            && self.right() >= other.right()
+            && self.bottom() >= other.bottom()
+    }
+
     /// Size of the overlap with `other` (0 when disjoint).
     pub fn intersection_size(&self, other: &Rect) -> (i32, i32) {
         let w = self.right().min(other.right()) - self.x.max(other.x);
@@ -256,6 +264,21 @@ pub fn resolve(p: &Placement, monitors: &[MonitorDesc]) -> Option<Resolved> {
     })
 }
 
+/// Rectangle to put a window back to where it was a moment ago: exactly the
+/// same one if its monitor (or one like it) is there again, even if hardly any
+/// of the window is visible.
+pub fn resolve_back(p: &Placement, monitors: &[MonitorDesc]) -> Option<Rect> {
+    let unchanged = |m: &MonitorDesc| {
+        (p.monitor.matches(m) || p.monitor.same_model(m))
+            && m.work == p.monitor.work
+            && m.dpi == p.monitor.dpi
+    };
+    if monitors.iter().any(unchanged) {
+        return Some(p.rect);
+    }
+    resolve(p, monitors).map(|r| r.rect)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,5 +463,35 @@ mod tests {
         assert_eq!(scale_dpi(100, 96, 0), 100);
         let c = clamp_into(Rect::new(-50, -50, 100, 100), Rect::new(0, 0, 500, 500));
         assert_eq!(c, Rect::new(0, 0, 100, 100));
+    }
+
+    #[test]
+    fn going_back_is_exact_even_if_hardly_visible() {
+        let m = mon("A", true, 0, 96);
+        let parked = Placement {
+            state: ShowState::Normal,
+            restore_maximized: false,
+            rect: Rect::new(-950, -30, 1000, 800),
+            monitor: MonitorRef::from_desc(&m),
+        };
+        let mons = [m.clone()];
+        assert_eq!(resolve_back(&parked, &mons), Some(parked.rect));
+        assert_ne!(resolve(&parked, &mons).unwrap().rect, parked.rect);
+        // On a changed monitor it has to be visible.
+        let mut other = m;
+        other.work.w = 500;
+        let mons = [other];
+        assert_eq!(
+            resolve_back(&parked, &mons),
+            resolve(&parked, &mons).map(|r| r.rect)
+        );
+        assert_eq!(resolve_back(&parked, &[]), None);
+    }
+
+    #[test]
+    fn covering() {
+        let r = Rect::new(0, 0, 100, 100);
+        assert!(r.covers(&r) && Rect::new(-1, -1, 102, 102).covers(&r));
+        assert!(!Rect::new(0, 0, 100, 99).covers(&r) && !Rect::new(1, 0, 100, 100).covers(&r));
     }
 }

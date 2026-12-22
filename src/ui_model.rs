@@ -58,6 +58,8 @@ pub struct Snapshot {
     pub entries: Vec<Entry>,
     /// The active layout was saved with other monitors than those attached.
     pub other_monitors: bool,
+    /// Saving would replace a layout that belongs to other monitors.
+    pub foreign: bool,
     /// Change that can be undone (`true`: was undone and can be redone).
     pub undo: Option<(Change, bool)>,
     /// Answer to [`UiCommand::FindUnused`].

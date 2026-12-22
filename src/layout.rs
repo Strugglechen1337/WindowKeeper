@@ -45,6 +45,15 @@ pub struct Assigned {
     pub certain: bool,
 }
 
+/// An open window that holds an entry but cannot be seen right now: it is in the
+/// tray, on another desktop or does not respond.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hidden {
+    pub id: isize,
+    pub entry: usize,
+    pub identity: Identity,
+}
+
 /// What was done to a layout (and can be undone).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -191,14 +200,72 @@ impl Layout {
     /// entries take part in the matching (so a live window is not paired with
     /// a different entry) but are never returned.
     pub fn restore_plan(&self, live: &[Identity]) -> Vec<Option<usize>> {
-        self.restore_plan_claimed(live, &vec![Claim::Free; live.len()])
+        self.restore_plan_claimed(live, &vec![Claim::Free; live.len()], &[])
     }
 
     /// [`Self::restore_plan`] that respects existing assignments.
-    pub fn restore_plan_claimed(&self, live: &[Identity], claims: &[Claim]) -> Vec<Option<usize>> {
-        match_windows_claimed(&self.identities(), live, claims)
+    pub fn restore_plan_claimed(
+        &self,
+        live: &[Identity],
+        claims: &[Claim],
+        hidden: &[Hidden],
+    ) -> Vec<Option<usize>> {
+        self.owners(live, claims, hidden)
             .into_iter()
+            .take(live.len())
             .map(|m| m.filter(|&si| !self.windows[si].ignored))
+            .collect()
+    }
+
+    /// Entry of every live window, followed by those of the hidden ones.
+    fn owners(&self, live: &[Identity], claims: &[Claim], hidden: &[Hidden]) -> Vec<Option<usize>> {
+        let ids: Vec<Identity> = live
+            .iter()
+            .chain(hidden.iter().map(|h| &h.identity))
+            .cloned()
+            .collect();
+        let claims: Vec<Claim> = claims
+            .iter()
+            .copied()
+            .chain(hidden.iter().map(|h| Claim::Hidden(h.entry)))
+            .collect();
+        match_windows_claimed(&self.identities(), &ids, &claims)
+    }
+
+    /// Windows that hold an entry but are not among the `shown` ones. `identify`
+    /// returns `None` for windows that no longer exist.
+    pub fn hidden(
+        &self,
+        shown: &[isize],
+        identify: impl Fn(isize) -> Option<Identity>,
+    ) -> Vec<Hidden> {
+        let mut out: Vec<Hidden> = self
+            .claims
+            .iter()
+            .filter(|(id, _)| !shown.contains(id))
+            .filter_map(|(&id, a)| {
+                let saved = &self.windows.get(a.entry)?.identity;
+                let now = identify(id)?;
+                // Saved from this very window: it fits, whatever its title is now.
+                // The program is compared because Windows reuses handles.
+                let fits = a.certain && saved.exe_path.eq_ignore_ascii_case(&now.exe_path);
+                Some(Hidden {
+                    id,
+                    entry: a.entry,
+                    identity: if fits { saved.clone() } else { now },
+                })
+            })
+            .collect();
+        out.sort_by_key(|h| h.id);
+        out
+    }
+
+    /// Whether a live window belongs to an ignored entry.
+    pub fn is_ignored(&self, live: &[Identity], claims: &[Claim], hidden: &[Hidden]) -> Vec<bool> {
+        self.owners(live, claims, hidden)
+            .into_iter()
+            .take(live.len())
+            .map(|m| m.is_some_and(|si| self.windows[si].ignored))
             .collect()
     }
 
@@ -220,17 +287,22 @@ impl Layout {
     pub fn merge(&mut self, live: Vec<Entry>) -> bool {
         let before = self.windows.clone();
         let claims = vec![Claim::Free; live.len()];
-        self.merge_claimed(live, &claims);
+        self.merge_claimed(live, &claims, &[]);
         self.windows != before
     }
 
     /// [`Self::merge`] that respects existing assignments. Returns the entry
-    /// every live window belongs to now.
-    pub fn merge_claimed(&mut self, live: Vec<Entry>, claims: &[Claim]) -> Vec<Option<usize>> {
+    /// every live window belongs to now, followed by those of the hidden ones.
+    pub fn merge_claimed(
+        &mut self,
+        live: Vec<Entry>,
+        claims: &[Claim],
+        hidden: &[Hidden],
+    ) -> Vec<Option<usize>> {
         let ids: Vec<Identity> = live.iter().map(|e| e.identity.clone()).collect();
-        let matches = match_windows_claimed(&self.identities(), &ids, claims);
-        let mut owner = Vec::with_capacity(live.len());
-        for (entry, m) in live.into_iter().zip(matches) {
+        let mut matches = self.owners(&ids, claims, hidden).into_iter();
+        let mut owner = Vec::with_capacity(ids.len() + hidden.len());
+        for (entry, m) in live.into_iter().zip(matches.by_ref()) {
             let idx = m.unwrap_or(self.windows.len());
             match self.windows.get_mut(idx) {
                 Some(e) if e.ignored => {}
@@ -243,12 +315,14 @@ impl Layout {
                     self.windows.push(Entry { launch, ..entry });
                 }
             }
-            owner.push(idx);
+            owner.push(Some(idx));
         }
-        let kept = self.trim(&owner);
+        owner.extend(matches);
+        let open: Vec<usize> = owner.iter().copied().flatten().collect();
+        let kept = self.trim(&open);
         owner
             .into_iter()
-            .map(|i| kept.iter().position(|&k| k == i))
+            .map(|i| i.and_then(|i| kept.iter().position(|&k| k == i)))
             .collect()
     }
 
@@ -300,15 +374,25 @@ impl Layout {
     }
 
     /// Take over the open windows (`ids` are their handles) as the new state.
-    pub fn capture(&mut self, ids: &[isize], live: Vec<Entry>, monitors: &[MonitorDesc], now: u64) {
+    /// The entries of `hidden` windows stay as they are.
+    pub fn capture(
+        &mut self,
+        ids: &[isize],
+        live: Vec<Entry>,
+        hidden: &[Hidden],
+        monitors: &[MonitorDesc],
+        now: u64,
+    ) {
         let before = self.state(Change::Save);
         let known = self.known_claims(ids);
-        let owners = self.merge_claimed(live, &known);
+        let owners = self.merge_claimed(live, &known, hidden);
+        let was_certain = |id| self.claims.get(&id).is_some_and(|a| a.certain);
         self.claims = ids
             .iter()
+            .map(|&id| (id, true))
+            .chain(hidden.iter().map(|h| (h.id, was_certain(h.id))))
             .zip(owners)
-            .filter_map(|(&id, entry)| {
-                let certain = true;
+            .filter_map(|((id, certain), entry)| {
                 entry.map(|entry| (id, Assigned { entry, certain }))
             })
             .collect();
@@ -443,6 +527,14 @@ impl Layout {
             }
         }
         out
+    }
+
+    /// Whether this is the layout for the attached monitors, so that saving may
+    /// replace it. Otherwise it belongs to another place.
+    pub fn is_for(&self, monitors: &[MonitorDesc]) -> bool {
+        let fit = self.fit(monitors);
+        // Old files only know the monitors that had windows on them.
+        self.is_empty() || fit >= Fit::SameModels || (self.monitors.is_empty() && fit != Fit::No)
     }
 
     /// How well this layout suits the attached monitors.
@@ -609,7 +701,7 @@ mod tests {
         // Both windows changed their titles; by title alone they would swap.
         let live = vec![entry("Beta", 10), entry("Alpha", 20)];
         let claims = [Claim::Settled(Some(0)), Claim::Settled(Some(1))];
-        assert_eq!(l.merge_claimed(live, &claims), vec![Some(0), Some(1)]);
+        assert_eq!(l.merge_claimed(live, &claims, &[]), vec![Some(0), Some(1)]);
         assert_eq!(l.windows[0].placement.rect.x, 1);
         assert_eq!(l.windows[1].placement.rect.x, 20);
     }
@@ -639,10 +731,10 @@ mod tests {
     #[test]
     fn saving_can_be_undone_and_redone() {
         let mut l = Layout::default();
-        l.capture(&[10, 11], vec![entry("A", 1), entry("B", 2)], &[], 100);
+        l.capture(&[10, 11], vec![entry("A", 1), entry("B", 2)], &[], &[], 100);
         assert!(l.undo.is_none(), "nothing to go back to");
         // Same windows with new titles and places, swapped order.
-        l.capture(&[11, 10], vec![entry("A", 5), entry("B", 6)], &[], 200);
+        l.capture(&[11, 10], vec![entry("A", 5), entry("B", 6)], &[], &[], 200);
         assert_eq!(titles(&l), ["B", "A"]);
         assert_eq!(claim(&l, 11), Some((1, true)));
         let saved = l.windows.clone();
@@ -655,7 +747,7 @@ mod tests {
         assert!(!l.undo.as_ref().unwrap().redo);
         // Saving the same state again keeps the way back.
         let undo = l.undo.clone();
-        l.capture(&[11, 10], vec![entry("A", 5), entry("B", 6)], &[], 300);
+        l.capture(&[11, 10], vec![entry("A", 5), entry("B", 6)], &[], &[], 300);
         assert_eq!(l.undo, undo);
         assert!(!Layout::default().undo());
     }
@@ -663,8 +755,8 @@ mod tests {
     #[test]
     fn undo_follows_windows_with_new_titles() {
         let mut l = Layout::default();
-        l.capture(&[10, 11], vec![entry("A", 1), entry("B", 2)], &[], 1);
-        l.capture(&[10, 11], vec![entry("New", 1), entry("B", 2)], &[], 2);
+        l.capture(&[10, 11], vec![entry("A", 1), entry("B", 2)], &[], &[], 1);
+        l.capture(&[10, 11], vec![entry("New", 1), entry("B", 2)], &[], &[], 2);
         l.undo();
         assert_eq!(claim(&l, 10), Some((0, false)));
         assert_eq!(claim(&l, 11), Some((1, false)));
@@ -674,7 +766,7 @@ mod tests {
     fn removing_moves_assignments_and_can_be_undone() {
         let mut l = Layout::default();
         let live = ["A", "B", "C", "B"].map(|t| entry(t, 0)).to_vec();
-        l.capture(&[1, 2, 3, 4], live, &[], 1);
+        l.capture(&[1, 2, 3, 4], live, &[], &[], 1);
         l.remove(&[2, 0], Change::CleanUp);
         assert_eq!(titles(&l), ["B", "B"]);
         assert_eq!(claim(&l, 2), Some((0, true)));
@@ -710,7 +802,7 @@ mod tests {
             app("mail", "Inbox"),
             app("busy", "Busy"),
         ];
-        l.capture(&[1, 2, 3, 4, 5, 6], all, &[], 1);
+        l.capture(&[1, 2, 3, 4, 5, 6], all, &[], &[], 1);
         l.windows[2].ignored = true;
         // Window 2 and the mail app were closed; 4 and 6 cannot be read.
         let open = |id| [1, 4, 6].contains(&id);
@@ -811,5 +903,97 @@ mod tests {
         l.merge(vec![entry("A", 1), entry("B", 2)]);
         assert_eq!(l.position_of(&entry("B", 0).identity), Some(1));
         assert_eq!(l.position_of(&entry("Z", 0).identity), None);
+    }
+
+    fn desk_monitor(model: &str, port: &str) -> MonitorDesc {
+        MonitorDesc {
+            device_id: format!("\\\\?\\DISPLAY#{model}#{port}"),
+            gdi_name: format!("{model}{port}"),
+            adapter: "A".into(),
+            rect: Rect::new(0, 0, 100, 100),
+            work: Rect::new(0, 0, 100, 90),
+            dpi: 96,
+            primary: true,
+        }
+    }
+
+    fn hidden(l: &Layout, shown: &[isize], titles: &[(isize, &str)]) -> Vec<Hidden> {
+        l.hidden(shown, |id| {
+            let (_, title) = titles.iter().find(|(w, _)| *w == id)?;
+            Some(entry(title, 0).identity)
+        })
+    }
+
+    #[test]
+    fn hidden_window_keeps_its_entry_when_another_one_opens() {
+        let mut l = Layout::default();
+        l.capture(&[1], vec![entry("Chat", 1)], &[], &[], 1);
+        // Closed to the tray, then a meeting opens.
+        let h = hidden(&l, &[2], &[(1, "Chat")]);
+        assert_eq!((h.len(), h[0].entry), (1, 0));
+        let meeting = [entry("Meeting", 0).identity];
+        let plan = |h: &[Hidden]| l.restore_plan_claimed(&meeting, &[Claim::Free], h);
+        assert_eq!(plan(&h), vec![None]);
+        // Really closed: the entry is free again.
+        assert_eq!(plan(&hidden(&l, &[2], &[])), vec![Some(0)]);
+        // The same goes if another program got the handle.
+        let other = Identity {
+            exe_path: "other.exe".into(),
+            ..entry("Chat", 1).identity
+        };
+        assert_eq!(
+            plan(&l.hidden(&[2], |_| Some(other.clone()))),
+            vec![Some(0)]
+        );
+        // A new title does not matter.
+        assert_eq!(plan(&hidden(&l, &[2], &[(1, "Calls")])), vec![None]);
+    }
+
+    #[test]
+    fn saving_leaves_the_entries_of_hidden_windows_alone() {
+        let mut l = Layout::default();
+        let two = vec![entry("Chat", 1), entry("Notes", 2)];
+        l.capture(&[1, 2], two, &[], &[], 1);
+        let h = hidden(&l, &[2, 3], &[(1, "Chat")]);
+        let now = vec![entry("Notes", 20), entry("Meeting", 30)];
+        l.capture(&[2, 3], now, &h, &[], 2);
+        let saved: Vec<_> = l
+            .windows
+            .iter()
+            .map(|e| (e.identity.title.as_str(), e.placement.rect.x))
+            .collect();
+        assert_eq!(saved, vec![("Chat", 1), ("Notes", 20), ("Meeting", 30)]);
+        // Still assigned, so it is neither unused nor given away later.
+        assert_eq!(l.claims[&1].entry, 0);
+        assert_eq!((l.claims[&2].entry, l.claims[&3].entry), (1, 2));
+        let live = [entry("Notes", 0).identity, entry("Meeting", 0).identity];
+        assert_eq!(l.unused(&[2, 3], &live, |_| true, &[]), Unused::default());
+    }
+
+    #[test]
+    fn ignored_windows_are_recognized() {
+        let mut l = Layout::default();
+        l.capture(&[1, 2], vec![entry("A", 1), entry("B", 2)], &[], &[], 1);
+        l.windows[1].ignored = true;
+        let live = [entry("B", 0).identity, entry("A", 0).identity];
+        let claims = l.known_claims(&[2, 1]);
+        assert_eq!(l.is_ignored(&live, &claims, &[]), vec![true, false]);
+    }
+
+    #[test]
+    fn saving_may_only_replace_the_layout_of_these_monitors() {
+        let (a, b) = (desk_monitor("AAA", "1"), desk_monitor("BBB", "1"));
+        let mut l = Layout::default();
+        assert!(l.is_for(std::slice::from_ref(&a)));
+        l.capture(&[1], vec![entry("A", 1)], &[], &[a.clone(), b.clone()], 1);
+        assert!(l.is_for(&[a.clone(), b.clone()]));
+        // Undocked, with one more, and at a desk of the same kind.
+        assert!(!l.is_for(std::slice::from_ref(&a)));
+        assert!(!l.is_for(&[a.clone(), b.clone(), desk_monitor("CCC", "1")]));
+        assert!(l.is_for(&[a.clone(), desk_monitor("BBB", "2")]));
+        // Old files only know the monitors of the windows.
+        l.monitors.clear();
+        l.windows[0].placement.monitor = MonitorRef::from_desc(&a);
+        assert!(l.is_for(&[a, b.clone()]) && !l.is_for(&[b]));
     }
 }

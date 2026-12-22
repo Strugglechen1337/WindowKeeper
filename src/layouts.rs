@@ -132,20 +132,24 @@ impl Layouts {
         }
     }
 
-    pub fn load(path: &Path) -> io::Result<Layouts> {
-        let text = crate::paths::retry(
-            || std::fs::read_to_string(path),
-            |e| {
-                !matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::InvalidData
-                )
-            },
-        )?;
-        let mut l: Layouts = serde_json::from_str(&text)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        l.position = l.position.min(l.others.len());
-        Ok(l)
+    /// Load the layouts. Same rules as for [`crate::config::Config::load`].
+    pub fn load(path: &Path) -> io::Result<(Layouts, bool)> {
+        let layouts = match crate::paths::read_patiently(path) {
+            Ok(None) => return Ok((Layouts::default(), false)),
+            Ok(Some(text)) => serde_json::from_str::<Layouts>(&text).ok(),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => None,
+            Err(e) => return Err(e),
+        };
+        Ok(match layouts {
+            Some(mut l) => {
+                l.position = l.position.min(l.others.len());
+                (l, false)
+            }
+            None => {
+                crate::paths::set_aside(path);
+                (Layouts::default(), true)
+            }
+        })
     }
 
     pub fn to_json(&self) -> String {
@@ -159,6 +163,18 @@ impl Layouts {
 
 fn same_name(a: &str, b: &str) -> bool {
     a.trim().to_lowercase() == b.trim().to_lowercase()
+}
+
+/// Suggestion for the name of a new layout, e.g. "2 Monitore".
+pub fn free_name(names: &[String], monitors: usize) -> String {
+    let base = match monitors {
+        1 => "1 Monitor".to_string(),
+        n => format!("{n} Monitore"),
+    };
+    std::iter::once(base.clone())
+        .chain((2..).map(|i| format!("{base} ({i})")))
+        .find(|n| name_is_usable(names, n, None))
+        .unwrap_or(base)
 }
 
 /// Whether a layout may get this name (`except`: its own place in the list).
@@ -286,18 +302,28 @@ mod tests {
     }
 
     #[test]
+    fn suggested_names_are_free() {
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(free_name(&[], 1), "1 Monitor");
+        assert_eq!(free_name(&names(&["Standard"]), 3), "3 Monitore");
+        let taken = names(&["2 monitore", "2 Monitore (2)"]);
+        assert_eq!(free_name(&taken, 2), "2 Monitore (3)");
+    }
+
+    #[test]
     fn load_repairs_the_position() {
         let dir = std::env::temp_dir().join(format!("wk-layouts-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("layout.json");
         std::fs::write(&p, "{\"version\":1,\"windows\":[],\"position\":7}").unwrap();
-        assert_eq!(Layouts::load(&p).unwrap().position, 0);
+        assert_eq!(Layouts::load(&p).unwrap().0.position, 0);
         std::fs::write(&p, "{").unwrap();
-        let e = Layouts::load(&p).unwrap_err();
-        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(Layouts::load(&p).unwrap(), (Layouts::default(), true));
+        assert!(!p.exists() && dir.join("layout.json.bad").exists());
+        assert_eq!(Layouts::load(&p).unwrap(), (Layouts::default(), false));
         let l = named(&["A", "B"]);
         l.save(&p).unwrap();
-        assert_eq!(Layouts::load(&p).unwrap(), l);
+        assert_eq!(Layouts::load(&p).unwrap(), (l, false));
         std::fs::remove_dir_all(&dir).ok();
     }
 }
