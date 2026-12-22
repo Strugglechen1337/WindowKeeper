@@ -8,28 +8,33 @@ use crate::layout::Entry;
 use crate::matching::Identity;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::time::Duration;
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{CloseHandle, BOOL, FILETIME, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, DISPLAY_DEVICEW, HDC, HMONITOR,
     MONITORINFO, MONITORINFOEXW,
 };
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcessId, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindow, GetWindowLongW, GetWindowPlacement, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible, IsZoomed,
-    SetWindowPlacement, SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_OWNER, SET_WINDOW_POS_FLAGS,
-    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE,
-    SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WINDOWPLACEMENT_FLAGS, WPF_RESTORETOMAXIMIZED,
-    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    EnumWindows, GetClassNameW, GetShellWindow, GetWindow, GetWindowLongW, GetWindowPlacement,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
+    IsWindowVisible, IsZoomed, SetWindowPlacement, SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_OWNER,
+    SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SW_SHOWMAXIMIZED,
+    SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WINDOWPLACEMENT_FLAGS,
+    WPF_RESTORETOMAXIMIZED, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 /// A tracked live window together with its current saved-form entry.
@@ -302,6 +307,93 @@ pub fn enumerate(mons: &[MonitorDesc]) -> Vec<Live> {
         let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
     }
     ctx.out
+}
+
+/// Executable paths of all running processes this user may query.
+pub fn running_exes() -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cache = HashMap::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return out;
+        };
+        let mut pe = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut more = Process32FirstW(snap, &mut pe).is_ok();
+        while more {
+            out.extend(process_path(pe.th32ProcessID, &mut cache));
+            more = Process32NextW(snap, &mut pe).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+    out
+}
+
+/// Executables that own a visible, titled application window. Unlike
+/// [`enumerate`] this includes windows that are busy (hung) while starting.
+pub fn windowed_exes() -> Vec<String> {
+    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let pids = &mut *(lp.0 as *mut Vec<u32>);
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let tool = ex & WS_EX_TOOLWINDOW.0 != 0 && ex & WS_EX_APPWINDOW.0 == 0;
+        let mut title = [0u16; 2];
+        if IsWindowVisible(hwnd).as_bool()
+            && cloaked == 0
+            && !tool
+            && GetWindowTextW(hwnd, &mut title) > 0
+        {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            pids.push(pid);
+        }
+        BOOL(1)
+    }
+    let mut pids: Vec<u32> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut pids as *mut _ as isize));
+    }
+    pids.sort_unstable();
+    pids.dedup();
+    let mut cache = HashMap::new();
+    pids.into_iter()
+        .filter_map(|p| process_path(p, &mut cache))
+        .collect()
+}
+
+/// How long the desktop shell (Explorer) is running, i.e. roughly the time
+/// since login. `None` if there is no shell yet.
+pub fn shell_age() -> Option<Duration> {
+    let ticks = |t: FILETIME| ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64;
+    unsafe {
+        let shell = GetShellWindow();
+        if shell.0.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(shell, Some(&mut pid));
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut created = FILETIME::default();
+        let (mut a, mut b, mut c) = Default::default();
+        let r = GetProcessTimes(h, &mut created, &mut a, &mut b, &mut c);
+        let _ = CloseHandle(h);
+        r.ok()?;
+        let age = ticks(GetSystemTimeAsFileTime()).saturating_sub(ticks(created));
+        Some(Duration::from_micros(age / 10))
+    }
+}
+
+/// True if the window is currently minimized.
+pub fn is_minimized(id: isize) -> bool {
+    unsafe { IsIconic(hwnd_from(id)).as_bool() }
 }
 
 fn to_ws_rect(r: &Rect, off: (i32, i32)) -> RECT {

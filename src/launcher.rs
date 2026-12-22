@@ -7,6 +7,7 @@ use crate::matching::canonical_exe_key;
 use crate::ui_model::exe_file_name;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// System/shell hosts that should never be launched directly as standalone apps.
 const NON_LAUNCHABLE: &[&str] = &[
@@ -67,6 +68,50 @@ pub fn plan_launches(layout: &Layout, running_exes: &[String]) -> Vec<String> {
     plan
 }
 
+/// Time after login in which apps with their own autostart (and apps Windows
+/// reopens itself) get the chance to come up first.
+pub const LOGIN_SETTLE: Duration = Duration::from_secs(20);
+/// Minimum delay before the first launch.
+const MIN_SETTLE: Duration = Duration::from_secs(2);
+/// How long a running app without a window may take to show one.
+pub const WINDOW_GRACE: Duration = Duration::from_secs(45);
+
+/// Delay before the first launch, given how long the desktop shell is running
+/// (`None`: it is not up yet).
+pub fn settle_delay(shell_age: Option<Duration>) -> Duration {
+    LOGIN_SETTLE
+        .saturating_sub(shell_age.unwrap_or_default())
+        .max(MIN_SETTLE)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchDecision {
+    /// The app already has a window.
+    Skip,
+    /// The app is starting by itself, wait for its window.
+    Wait,
+    Launch,
+}
+
+/// Decide right before a launch. `running_for` is how long the process has been
+/// seen without a window (`None`: not running). After [`WINDOW_GRACE`] the app
+/// sits in the background (Edge startup boost, Teams in the tray); launching
+/// it then only brings up its window.
+pub fn decide_launch(has_window: bool, running_for: Option<Duration>) -> LaunchDecision {
+    match running_for {
+        _ if has_window => LaunchDecision::Skip,
+        Some(t) if t < WINDOW_GRACE => LaunchDecision::Wait,
+        _ => LaunchDecision::Launch,
+    }
+}
+
+/// Numeric version of a folder like `app-1.10.2` for comparison.
+fn folder_version(name: &str) -> Vec<u64> {
+    name.split(|c: char| !c.is_ascii_digit())
+        .filter_map(|n| n.parse().ok())
+        .collect()
+}
+
 /// If `path` points inside a `WindowsApps\<Name>_<Version>_<Arch>__<Publisher>`
 /// package directory, return its PackageFamilyName, package root and exe name.
 pub fn msix_info(path: &str) -> Option<MsixInfo> {
@@ -97,10 +142,11 @@ pub fn msix_info(path: &str) -> Option<MsixInfo> {
 }
 
 /// Extract an `<Application Id="..." Executable="...">` id from `AppxManifest.xml`.
-/// Prefers an entry whose `Executable` ends with `exe_name`, otherwise falls back
-/// to the first `<Application Id="...">`.
+/// Prefers an entry whose `Executable` ends with `exe_name`. Otherwise the id is
+/// only used if the package has a single application (never start a wrong one).
 pub fn parse_manifest_app_id(xml: &str, exe_name: &str) -> Option<String> {
     let mut first_id: Option<String> = None;
+    let mut count = 0;
     let exe_lower = exe_name.to_ascii_lowercase();
     let mut rest = xml;
     while let Some(pos) = rest.find("<Application") {
@@ -119,6 +165,7 @@ pub fn parse_manifest_app_id(xml: &str, exe_name: &str) -> Option<String> {
         let Some(id) = xml_attr(tag, "Id") else {
             continue;
         };
+        count += 1;
         if first_id.is_none() {
             first_id = Some(id.to_string());
         }
@@ -129,7 +176,7 @@ pub fn parse_manifest_app_id(xml: &str, exe_name: &str) -> Option<String> {
             }
         }
     }
-    first_id
+    first_id.filter(|_| count == 1)
 }
 
 fn xml_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
@@ -170,7 +217,7 @@ pub fn resolve_launch_path(path: &Path) -> Option<PathBuf> {
             exe.is_file().then_some((name, exe))
         })
         .collect();
-    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    candidates.sort_by_key(|c| folder_version(&c.0));
     candidates.pop().map(|(_, p)| p)
 }
 
@@ -209,52 +256,89 @@ pub fn resolve_launch_target(raw: &str, local_app_data: Option<&Path>) -> Option
     resolve_launch_path(Path::new(raw)).map(LaunchTarget::Exe)
 }
 
-/// Spawn planned applications on a background thread with a small stagger so
-/// Windows startup stays responsive.
+/// Start the planned applications on a background thread, one after another.
+/// Every app is checked again right before its launch, because many start
+/// themselves at login and would otherwise be opened twice.
 #[cfg(windows)]
 pub fn launch_staggered(paths: Vec<String>) {
+    use crate::winapi;
+    use crate::{log_info, log_warn};
+    use std::time::Instant;
+
     if paths.is_empty() {
         return;
     }
-    use crate::{log_info, log_warn};
-    use std::process::Command;
-    use std::time::Duration;
-
     std::thread::spawn(move || {
-        // Give the desktop/shell a short moment right after login.
-        std::thread::sleep(Duration::from_secs(2));
+        let delay = settle_delay(winapi::shell_age());
+        log_info!("App-Start beginnt in {} s", delay.as_secs());
+        std::thread::sleep(delay);
         let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-        for raw in paths {
-            let name = exe_file_name(&raw).to_string();
-            let Some(target) = resolve_launch_target(&raw, local_app_data.as_deref()) else {
-                log_warn!("App beim Start nicht gefunden oder nicht startbar: {raw}");
-                continue;
-            };
-            let res = match &target {
-                LaunchTarget::Exe(resolved) => {
-                    let mut cmd = Command::new(resolved);
-                    let is_alias = resolved
-                        .to_string_lossy()
-                        .to_ascii_lowercase()
-                        .contains("\\microsoft\\windowsapps\\");
-                    if !is_alias {
-                        if let Some(dir) = resolved.parent() {
-                            cmd.current_dir(dir);
+        // Path and the time its process was first seen without a window.
+        let mut queue: Vec<(String, Option<Instant>)> =
+            paths.into_iter().map(|p| (p, None)).collect();
+        while !queue.is_empty() {
+            let mut waiting = Vec::new();
+            for (raw, seen) in queue {
+                let name = exe_file_name(&raw).to_string();
+                let key = canonical_exe_key(&raw);
+                let is_in = |v: Vec<String>| v.iter().any(|p| canonical_exe_key(p) == key);
+                // Processes first: a window that appears in between is still seen.
+                let since =
+                    is_in(winapi::running_exes()).then(|| seen.unwrap_or_else(Instant::now));
+                let has_window = is_in(winapi::windowed_exes());
+                match decide_launch(has_window, since.map(|t| t.elapsed())) {
+                    LaunchDecision::Skip => log_info!("App läuft bereits, kein Start: {name}"),
+                    LaunchDecision::Wait => {
+                        if seen.is_none() {
+                            log_info!("App startet bereits selbst, warte auf ihr Fenster: {name}");
                         }
+                        waiting.push((raw, since));
                     }
-                    cmd.spawn()
+                    LaunchDecision::Launch => {
+                        match resolve_launch_target(&raw, local_app_data.as_deref()) {
+                            Some(target) => match spawn_target(&target) {
+                                Ok(_) => log_info!("App gestartet: {name}"),
+                                Err(e) => {
+                                    log_warn!("App konnte nicht gestartet werden ({name}): {e}")
+                                }
+                            },
+                            None => {
+                                log_warn!(
+                                    "App beim Start nicht gefunden oder nicht startbar: {raw}"
+                                )
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(800));
+                    }
                 }
-                LaunchTarget::AppsFolder(aumid) => Command::new("explorer.exe")
-                    .arg(format!("shell:AppsFolder\\{aumid}"))
-                    .spawn(),
-            };
-            match res {
-                Ok(_) => log_info!("App gestartet: {name}"),
-                Err(e) => log_warn!("App konnte nicht gestartet werden ({name}): {e}"),
             }
-            std::thread::sleep(Duration::from_millis(800));
+            queue = waiting;
+            if !queue.is_empty() {
+                std::thread::sleep(Duration::from_secs(1));
+            }
         }
     });
+}
+
+#[cfg(windows)]
+fn spawn_target(target: &LaunchTarget) -> std::io::Result<std::process::Child> {
+    use std::process::Command;
+    match target {
+        LaunchTarget::Exe(exe) => {
+            let mut cmd = Command::new(exe);
+            let is_alias = exe
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .contains("\\microsoft\\windowsapps\\");
+            if let Some(dir) = exe.parent().filter(|_| !is_alias) {
+                cmd.current_dir(dir);
+            }
+            cmd.spawn()
+        }
+        LaunchTarget::AppsFolder(aumid) => Command::new("explorer.exe")
+            .arg(format!("shell:AppsFolder\\{aumid}"))
+            .spawn(),
+    }
 }
 
 #[cfg(test)]
@@ -333,6 +417,54 @@ mod tests {
         let resolved = resolve_launch_path(&old_dir.join("MyApp.exe"));
         assert_eq!(resolved, Some(new_exe));
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn newest_squirrel_folder_is_chosen_numerically() {
+        let base = std::env::temp_dir().join(format!("wk-launch-num-{}", std::process::id()));
+        for v in ["app-1.9.0", "app-1.10.0"] {
+            std::fs::create_dir_all(base.join(v)).unwrap();
+            std::fs::write(base.join(v).join("MyApp.exe"), b"bin").unwrap();
+        }
+        assert_eq!(
+            resolve_launch_path(&base.join("app-1.8.0").join("MyApp.exe")),
+            Some(base.join("app-1.10.0").join("MyApp.exe"))
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn apps_that_start_themselves_are_not_launched_twice() {
+        let s = Duration::from_secs;
+        assert_eq!(decide_launch(true, None), LaunchDecision::Skip);
+        assert_eq!(decide_launch(true, Some(s(99))), LaunchDecision::Skip);
+        assert_eq!(decide_launch(false, Some(s(0))), LaunchDecision::Wait);
+        assert_eq!(
+            decide_launch(false, Some(WINDOW_GRACE)),
+            LaunchDecision::Launch
+        );
+        assert_eq!(decide_launch(false, None), LaunchDecision::Launch);
+    }
+
+    #[test]
+    fn launches_wait_longer_right_after_login() {
+        assert_eq!(settle_delay(None), LOGIN_SETTLE);
+        assert_eq!(
+            settle_delay(Some(Duration::from_secs(5))),
+            Duration::from_secs(15)
+        );
+        assert_eq!(settle_delay(Some(Duration::from_secs(3600))), MIN_SETTLE);
+    }
+
+    #[test]
+    fn manifest_never_picks_a_wrong_app() {
+        let xml = r#"<Applications><Application Id="People" Executable="P\People.exe"></Application>
+            <Application Id="Calendar" Executable="C\Calendar.exe"></Application></Applications>"#;
+        assert_eq!(
+            parse_manifest_app_id(xml, "Calendar.exe").as_deref(),
+            Some("Calendar")
+        );
+        assert_eq!(parse_manifest_app_id(xml, "Files.exe"), None);
     }
 
     #[test]

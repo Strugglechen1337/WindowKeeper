@@ -81,10 +81,39 @@ fn similarity(a: &str, b: &str) -> usize {
     prefix + suffix.min(a.len().min(b.len()) - prefix)
 }
 
-fn same_group(a: &Identity, b: &Identity) -> bool {
-    canonical_exe_key(&a.exe_path) == canonical_exe_key(&b.exe_path)
-        && a.class_name.eq_ignore_ascii_case(&b.class_name)
+/// Normalize a window class. WPF appends a GUID that is new on every start
+/// (`HwndWrapper[App.exe;;<guid>]`), so that part must not take part.
+pub fn canonical_class(class: &str) -> String {
+    let lower = class.to_lowercase();
+    if lower.starts_with("hwndwrapper[") {
+        if let Some((head, _guid)) = lower.rsplit_once(';') {
+            return head.to_string();
+        }
+    }
+    lower
 }
+
+/// True if both windows belong to the same application and window class.
+pub fn same_group(a: &Identity, b: &Identity) -> bool {
+    canonical_class(&a.class_name) == canonical_class(&b.class_name)
+        && canonical_exe_key(&a.exe_path) == canonical_exe_key(&b.exe_path)
+}
+
+/// What is already known about the saved entry a live window belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Claim {
+    /// New window, may take any free entry.
+    Free,
+    /// Recently assigned; its title may still change while the app loads, so
+    /// a clearly better entry may replace the current one.
+    Soft(usize),
+    /// Finally assigned (or finally without an entry): never changes and
+    /// blocks its entry for other windows.
+    Settled(Option<usize>),
+}
+
+/// A soft claim is only given up for an entry that fits better than this.
+const SOFT_CLAIM_BONUS: usize = 8;
 
 /// For every live window return the index of the saved identity it matches.
 ///
@@ -93,39 +122,52 @@ fn same_group(a: &Identity, b: &Identity) -> bool {
 /// windows are paired by best title similarity, then by order. For generic
 /// classes only title matches count. Every saved entry is used at most once.
 pub fn match_windows(saved: &[Identity], live: &[Identity]) -> Vec<Option<usize>> {
-    let mut result: Vec<Option<usize>> = vec![None; live.len()];
-    let mut used = vec![false; saved.len()];
+    match_windows_claimed(saved, live, &vec![Claim::Free; live.len()])
+}
 
-    // Pass A: exact title within the same group.
+/// [`match_windows`] that respects existing assignments (`claims[i]` belongs
+/// to `live[i]`).
+pub fn match_windows_claimed(
+    saved: &[Identity],
+    live: &[Identity],
+    claims: &[Claim],
+) -> Vec<Option<usize>> {
+    // Candidate pairs: (tier, score, live index, saved index).
+    let mut pairs: Vec<(u8, usize, usize, usize)> = Vec::new();
     for (li, l) in live.iter().enumerate() {
-        let lt = norm_title(&l.title);
-        let hit = saved
-            .iter()
-            .enumerate()
-            .find(|(si, s)| !used[*si] && same_group(s, l) && norm_title(&s.title) == lt);
-        if let Some((si, _)) = hit {
-            used[si] = true;
-            result[li] = Some(si);
-        }
-    }
-
-    // Pass B: non-generic classes, best similarity then order.
-    for (li, l) in live.iter().enumerate() {
-        if result[li].is_some() || is_generic_class(&l.class_name) {
+        let claim = claims.get(li).copied().unwrap_or(Claim::Free);
+        if let Claim::Settled(entry) = claim {
+            if let Some(si) = entry.filter(|&si| si < saved.len()) {
+                pairs.push((3, 0, li, si));
+            }
             continue;
         }
         let lt = norm_title(&l.title);
-        let mut best: Option<(usize, usize)> = None;
         for (si, s) in saved.iter().enumerate() {
-            if used[si] || !same_group(s, l) {
+            if !same_group(s, l) {
                 continue;
             }
-            let score = similarity(&lt, &norm_title(&s.title));
-            if best.is_none_or(|(_, b)| score > b) {
-                best = Some((si, score));
+            let st = norm_title(&s.title);
+            let mine = claim == Claim::Soft(si);
+            let bonus = if mine { SOFT_CLAIM_BONUS } else { 0 };
+            if st == lt {
+                pairs.push((2, bonus, li, si));
+            } else if mine || !is_generic_class(&l.class_name) {
+                pairs.push((1, similarity(&lt, &st) + bonus, li, si));
             }
         }
-        if let Some((si, _)) = best {
+    }
+    // Best pairs first; ties keep the order of the windows and entries.
+    pairs.sort_by(|a, b| {
+        (b.0, b.1)
+            .cmp(&(a.0, a.1))
+            .then((a.2, a.3).cmp(&(b.2, b.3)))
+    });
+
+    let mut result: Vec<Option<usize>> = vec![None; live.len()];
+    let mut used = vec![false; saved.len()];
+    for (_, _, li, si) in pairs {
+        if result[li].is_none() && !used[si] {
             used[si] = true;
             result[li] = Some(si);
         }
@@ -235,5 +277,90 @@ mod tests {
             ),
         ];
         assert_eq!(match_windows(&saved, &live), vec![Some(0), Some(1)]);
+    }
+
+    const OLK: &str = r"C:\Program Files\WindowsApps\Microsoft.OutlookForWindows_1.2_arm64__8wekyb3d8bbwe\olk.exe";
+
+    fn outlook(title: &str) -> Identity {
+        id(OLK, "Outlook Host", title)
+    }
+
+    #[test]
+    fn outlook_main_window_wins_its_entry_back_from_the_splash() {
+        let saved = [
+            outlook("Projektrunde – Besprechung – Kalender"),
+            outlook("Posteingang – Muster, Max – Outlook"),
+        ];
+        // The splash holds the inbox entry, the main window got the meeting.
+        let splash = outlook("Outlook");
+        let live = [splash, outlook("Kalender – Muster, Max – Outlook")];
+        let claims = [Claim::Soft(1), Claim::Soft(0)];
+        assert_eq!(
+            match_windows_claimed(&saved, &live, &claims),
+            vec![Some(0), Some(1)]
+        );
+        // Splash gone: the main window moves over to its own entry.
+        assert_eq!(
+            match_windows_claimed(&saved, &live[1..], &claims[1..]),
+            vec![Some(1)]
+        );
+    }
+
+    #[test]
+    fn best_fitting_window_gets_the_entry_regardless_of_order() {
+        let saved = [outlook("Posteingang – Muster, Max – Outlook")];
+        let live = [
+            outlook("Projektrunde – Besprechung"),
+            outlook("Kalender – Muster, Max – Outlook"),
+        ];
+        assert_eq!(match_windows(&saved, &live), vec![None, Some(0)]);
+    }
+
+    #[test]
+    fn settled_window_keeps_its_entry_when_a_second_one_opens() {
+        let saved = [id("e.exe", "Cls", "Start - Browser")];
+        // The new window is on top (first) and even has the saved title.
+        let live = [
+            id("e.exe", "Cls", "Start - Browser"),
+            id("e.exe", "Cls", "News - Browser"),
+        ];
+        assert_eq!(
+            match_windows_claimed(&saved, &live, &[Claim::Free, Claim::Settled(Some(0))]),
+            vec![None, Some(0)]
+        );
+        // A settled window without an entry never takes one.
+        assert_eq!(
+            match_windows_claimed(&saved, &live, &[Claim::Settled(None), Claim::Free]),
+            vec![None, Some(0)]
+        );
+    }
+
+    #[test]
+    fn small_title_changes_do_not_move_a_soft_claim() {
+        let saved = [id("e.exe", "Cls", "abc"), id("e.exe", "Cls", "abd")];
+        let live = [id("e.exe", "Cls", "abdx")];
+        assert_eq!(
+            match_windows_claimed(&saved, &live, &[Claim::Soft(0)]),
+            vec![Some(0)]
+        );
+    }
+
+    #[test]
+    fn wpf_class_guid_is_ignored() {
+        let saved = [id(
+            "h.exe",
+            "HwndWrapper[Client.UI;;a2ec3c6e-e8bc]",
+            "Client",
+        )];
+        let live = [id(
+            "h.exe",
+            "HwndWrapper[Client.UI;;4cf106a7-0d51]",
+            "Client",
+        )];
+        assert_eq!(match_windows(&saved, &live), vec![Some(0)]);
+        assert_ne!(
+            canonical_class("HwndWrapper[A;;1]"),
+            canonical_class("HwndWrapper[B;;1]")
+        );
     }
 }

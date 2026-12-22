@@ -1,9 +1,9 @@
 //! Tray application: hidden message window, WinEvent hooks, timers, menu.
 
 use crate::config::Config;
-use crate::geometry::Placement;
+use crate::geometry::{Placement, ShowState};
 use crate::layout::{Entry, Layout};
-use crate::matching::Identity;
+use crate::matching::{Claim, Identity};
 use crate::state::RunState;
 use crate::tray_event::{decode, TrayAction};
 use crate::ui_model::{exe_file_name, Bridge, UiCommand, UpdateStatus};
@@ -45,7 +45,10 @@ const TIMER_SCAN: usize = 8;
 
 /// Re-check delays (ms) after a restore: apps like Teams, Outlook or Edge
 /// often move their window again after it appeared.
-const VERIFY_DELAYS_MS: [u64; 5] = [1500, 3000, 6000, 12000, 20000];
+const VERIFY_DELAYS_MS: [u64; 7] = [1500, 3000, 6000, 12000, 20000, 35000, 60000];
+/// Only the first checks move a window back. The later ones merely notice that
+/// a slowly loading window belongs to a different saved entry.
+const REAPPLY_CHECKS: usize = 5;
 
 const ID_OPEN: usize = 1000;
 const ID_SAVE: usize = 1001;
@@ -89,6 +92,15 @@ enum UpdateSource {
     Gui,
 }
 
+/// A restored window that is still being re-checked.
+struct Verify {
+    due: Instant,
+    done: usize,
+    placement: Placement,
+    /// The window was seen at its target at least once.
+    confirmed: bool,
+}
+
 struct App {
     hwnd: HWND,
     exe: PathBuf,
@@ -102,8 +114,10 @@ struct App {
     watch_until: Option<Instant>,
     handled: HashSet<isize>,
     pending: HashMap<isize, (Instant, u32)>,
-    /// Restored windows to re-check: due time, checks done, target placement.
-    verify: HashMap<isize, (Instant, usize, Placement)>,
+    /// Saved entry each handled window was assigned to.
+    claims: HashMap<isize, Identity>,
+    /// Restored windows to re-check.
+    verify: HashMap<isize, Verify>,
     hicon: HICON,
     hooks: Vec<HWINEVENTHOOK>,
     taskbar_created: u32,
@@ -255,6 +269,7 @@ pub fn run() {
             watch_until: None,
             handled: HashSet::new(),
             pending: HashMap::new(),
+            claims: HashMap::new(),
             verify: HashMap::new(),
             hicon,
             hooks: Vec::new(),
@@ -667,6 +682,7 @@ fn restore_entry(app: &mut App, id: &Identity) {
     if winapi::apply(hwnd, &placement, &mons) {
         schedule_verify(app, hwnd, placement);
         app.handled.insert(hwnd);
+        app.claims.insert(hwnd, id.clone());
         mark_restored(app);
         b.notify(format!("Fenster von „{name}“ wiederhergestellt."));
     } else {
@@ -774,6 +790,7 @@ fn on_win_event(app: &mut App, event: u32, id: isize) {
         EVENT_OBJECT_DESTROY | EVENT_OBJECT_HIDE => {
             if event == EVENT_OBJECT_DESTROY {
                 app.handled.remove(&id);
+                app.claims.remove(&id);
             }
             app.pending.remove(&id);
             app.verify.remove(&id);
@@ -811,6 +828,13 @@ fn snapshot(app: &mut App) -> usize {
     }
     let live = winapi::enumerate(&mons);
     let n = live.len();
+    // The current positions are the wanted ones now: stop moving windows.
+    app.verify.clear();
+    app.pending.clear();
+    for l in &live {
+        app.handled.insert(l.hwnd);
+        app.claims.insert(l.hwnd, l.entry.identity.clone());
+    }
     let entries: Vec<Entry> = live.into_iter().map(|l| l.entry).collect();
     app.layout.merge(entries);
     write_layout(app);
@@ -869,6 +893,8 @@ fn restore(app: &mut App, manual: bool) -> usize {
     for (l, m) in live.iter().zip(&matches) {
         if let Some(si) = m {
             app.handled.insert(l.hwnd);
+            app.claims
+                .insert(l.hwnd, app.layout.windows[*si].identity.clone());
             let placement = app.layout.windows[*si].placement.clone();
             if winapi::apply(l.hwnd, &placement, &mons) {
                 n += 1;
@@ -889,7 +915,15 @@ fn restore(app: &mut App, manual: bool) -> usize {
 /// Re-check a restored window a few times and re-apply if the app moved it.
 fn schedule_verify(app: &mut App, hwnd: isize, placement: Placement) {
     let due = Instant::now() + Duration::from_millis(VERIFY_DELAYS_MS[0]);
-    app.verify.insert(hwnd, (due, 0, placement));
+    app.verify.insert(
+        hwnd,
+        Verify {
+            due,
+            done: 0,
+            placement,
+            confirmed: false,
+        },
+    );
     unsafe {
         SetTimer(app.hwnd, TIMER_VERIFY, 500, None);
     }
@@ -900,26 +934,53 @@ fn process_verify(app: &mut App) {
     let due: Vec<isize> = app
         .verify
         .iter()
-        .filter(|(_, (t, _, _))| *t <= now)
+        .filter(|(_, v)| v.due <= now)
         .map(|(k, _)| *k)
         .collect();
     if !due.is_empty() {
         let mons = winapi::monitors();
+        let live = winapi::enumerate(&mons);
+        let plan = plan_for(app, &live);
         for id in due {
-            let Some((_, done, placement)) = app.verify.remove(&id) else {
+            let Some(mut v) = app.verify.remove(&id) else {
                 continue;
             };
-            if !winapi::is_applied(id, &placement, &mons) && winapi::apply(id, &placement, &mons) {
+            // The title is often only final once the app has loaded (Outlook,
+            // Teams): move over to the entry that really belongs to the window.
+            let entry = live
+                .iter()
+                .position(|l| l.hwnd == id)
+                .and_then(|i| plan[i])
+                .map(|si| app.layout.windows[si].clone());
+            let mut reassigned = false;
+            if let Some(e) = entry {
+                if app.claims.get(&id) != Some(&e.identity) {
+                    log_info!("Fenster neu zugeordnet: {}", e.identity.title);
+                    app.claims.insert(id, e.identity);
+                    v.placement = e.placement;
+                    v.confirmed = false;
+                    reassigned = true;
+                }
+            }
+            let want_min = v.placement.state == ShowState::Minimized;
+            if v.confirmed && winapi::is_minimized(id) != want_min {
+                // It was in place already, so the user minimized or opened it.
+                continue;
+            }
+            if winapi::is_applied(id, &v.placement, &mons) {
+                v.confirmed = true;
+            } else if (reassigned || v.done < REAPPLY_CHECKS)
+                && winapi::apply(id, &v.placement, &mons)
+            {
                 log_info!(
                     "Fenster nach dem Start erneut positioniert (Versuch {})",
-                    done + 1
+                    v.done + 1
                 );
             }
-            let next = done + 1;
-            if let Some(delay) = VERIFY_DELAYS_MS.get(next) {
-                let wait = delay - VERIFY_DELAYS_MS[next - 1];
-                app.verify
-                    .insert(id, (now + Duration::from_millis(wait), next, placement));
+            v.done += 1;
+            if let Some(delay) = VERIFY_DELAYS_MS.get(v.done) {
+                v.due = now + Duration::from_millis(delay - VERIFY_DELAYS_MS[v.done - 1]);
+                app.verify.insert(id, v);
             }
         }
     }
@@ -928,6 +989,28 @@ fn process_verify(app: &mut App) {
             let _ = KillTimer(app.hwnd, TIMER_VERIFY);
         }
     }
+}
+
+/// Match live windows to saved entries, keeping existing assignments.
+fn plan_for(app: &App, live: &[winapi::Live]) -> Vec<Option<usize>> {
+    let ids: Vec<Identity> = live.iter().map(|l| l.entry.identity.clone()).collect();
+    let claims: Vec<Claim> = live
+        .iter()
+        .map(|l| {
+            if !app.handled.contains(&l.hwnd) {
+                return Claim::Free;
+            }
+            let entry = app
+                .claims
+                .get(&l.hwnd)
+                .and_then(|id| app.layout.position_of(id));
+            match entry {
+                Some(si) if app.verify.contains_key(&l.hwnd) => Claim::Soft(si),
+                _ => Claim::Settled(entry),
+            }
+        })
+        .collect();
+    app.layout.restore_plan_claimed(&ids, &claims)
 }
 
 /// Restore windows that appeared recently.
@@ -942,8 +1025,7 @@ fn process_pending(app: &mut App) {
     if !due.is_empty() {
         let mons = winapi::monitors();
         let live = winapi::enumerate(&mons);
-        let live_ids: Vec<_> = live.iter().map(|l| l.entry.identity.clone()).collect();
-        let matches = app.layout.restore_plan(&live_ids);
+        let matches = plan_for(app, &live);
         let mut restored_any = false;
         for id in due {
             let (_, attempts) = app.pending.remove(&id).unwrap_or((now, 0));
@@ -960,6 +1042,8 @@ fn process_pending(app: &mut App) {
                         );
                     }
                     app.handled.insert(id);
+                    app.claims
+                        .insert(id, app.layout.windows[si].identity.clone());
                 }
                 None if attempts < 5 => {
                     // Window may still be cloaked/untitled or initializing; retry shortly.
@@ -1001,8 +1085,7 @@ fn scan_unhandled(app: &mut App) {
         return;
     }
     let live = winapi::enumerate(&mons);
-    let live_ids: Vec<_> = live.iter().map(|l| l.entry.identity.clone()).collect();
-    let matches = app.layout.restore_plan(&live_ids);
+    let matches = plan_for(app, &live);
     let mut restored_any = false;
     for (l, m) in live.iter().zip(&matches) {
         if app.handled.contains(&l.hwnd) || app.pending.contains_key(&l.hwnd) {
@@ -1019,6 +1102,8 @@ fn scan_unhandled(app: &mut App) {
                 );
             }
             app.handled.insert(l.hwnd);
+            app.claims
+                .insert(l.hwnd, app.layout.windows[*si].identity.clone());
         }
     }
     if restored_any {

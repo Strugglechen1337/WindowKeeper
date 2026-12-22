@@ -1,7 +1,7 @@
 //! Persisted layout: saved window placements and the merge logic.
 
 use crate::geometry::Placement;
-use crate::matching::{canonical_exe_key, match_windows, Identity};
+use crate::matching::{match_windows, match_windows_claimed, same_group, Claim, Identity};
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::Path;
@@ -66,7 +66,12 @@ impl Layout {
     /// entries take part in the matching (so a live window is not paired with
     /// a different entry) but are never returned.
     pub fn restore_plan(&self, live: &[Identity]) -> Vec<Option<usize>> {
-        match_windows(&self.identities(), live)
+        self.restore_plan_claimed(live, &vec![Claim::Free; live.len()])
+    }
+
+    /// [`Self::restore_plan`] that respects existing assignments.
+    pub fn restore_plan_claimed(&self, live: &[Identity], claims: &[Claim]) -> Vec<Option<usize>> {
+        match_windows_claimed(&self.identities(), live, claims)
             .into_iter()
             .map(|m| m.filter(|&si| !self.windows[si].ignored))
             .collect()
@@ -115,11 +120,7 @@ impl Layout {
         while i < self.windows.len() {
             let id = self.windows[i].identity.clone();
             let group: Vec<usize> = (0..self.windows.len())
-                .filter(|&j| {
-                    let o = &self.windows[j].identity;
-                    canonical_exe_key(&o.exe_path) == canonical_exe_key(&id.exe_path)
-                        && o.class_name.eq_ignore_ascii_case(&id.class_name)
-                })
+                .filter(|&j| same_group(&self.windows[j].identity, &id))
                 .collect();
             if group.len() > MAX_PER_GROUP {
                 // Drop the oldest entry, preferring ones that are not ignored.

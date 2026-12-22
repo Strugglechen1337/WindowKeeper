@@ -21,7 +21,7 @@
 
 WindowKeeper ist eine kleine, **portable Windows-Tray-App**. Sie merkt sich Position, Größe, Zustand (normal/maximiert/minimiert) und Monitor Ihrer Anwendungsfenster und setzt sie nach dem Start oder Login automatisch wieder dorthin – praktisch bei Ultrawide- oder Mehrmonitor-Setups, an Docking-Stations oder wenn Windows nach dem Aufwachen alles durcheinandergewürfelt hat. Eine einzelne EXE, kein Installer, keine Registry-Einträge (außer dem optionalen Autostart).
 
-> **English in short:** WindowKeeper is a portable Windows tray app (single EXE, no installer) that remembers window positions, sizes and monitors and restores them at startup or login. It supports multiple monitors with per-monitor DPI v2, has a Windows 11 style overview GUI (German, light/dark), and a self-updater that verifies a SHA256 checksum. It never launches programs; it only repositions windows that are already running. Screenshots below show sample data.
+> **English in short:** WindowKeeper is a portable Windows tray app (single EXE, no installer) that remembers window positions, sizes and monitors and restores them at startup or login. It supports multiple monitors with per-monitor DPI v2, has a Windows 11 style overview GUI (German, light/dark), and a self-updater that verifies a SHA256 checksum. It can optionally start the saved apps at login (on by default, can be turned off globally or per window). Screenshots below show sample data.
 
 ## Screenshots
 
@@ -44,7 +44,7 @@ Dunkel und hell werden automatisch nach der Windows-Einstellung gewählt. *(Beis
 - **Portabel:** eine einzelne `WindowKeeper.exe`, Daten im Ordner `data/` daneben.
 - **Tray-App mit Autostart** (optional, per Schalter; schreibt nur `HKCU\...\Run`).
 - **Layout bewusst speichern:** Du legst mit *Layout jetzt speichern* fest, welcher Stand gilt. Es gibt kein automatisches Speichern, das einen guten Stand überschreiben könnte.
-- **Automatisch wiederherstellen & optional Apps starten** beim Start/Login mit dem zuletzt gespeicherten Layout. Nicht laufende Apps aus dem Layout können automatisch zeitversetzt gestartet werden (global in den Einstellungen und pro Fenster unter *Fenster* schaltbar; System-Hosts wie `explorer.exe` oder `ApplicationFrameHost.exe` werden übersprungen).
+- **Automatisch wiederherstellen & optional Apps starten** beim Start/Login mit dem zuletzt gespeicherten Layout. Nicht laufende Apps aus dem Layout können automatisch zeitversetzt gestartet werden (global in den Einstellungen und pro Fenster unter *Fenster* schaltbar; System-Hosts wie `explorer.exe` oder `ApplicationFrameHost.exe` werden übersprungen). Apps, die sich beim Login selbst starten, werden nicht doppelt geöffnet: WindowKeeper wartet nach dem Login kurz und prüft vor jedem Start erneut.
 - **Dauerhafte Beobachtung (optional, standardmäßig an):** Auch später am Tag geöffnete Fenster werden automatisch an ihren gespeicherten Platz gesetzt – inkl. Nachführung, falls Apps sich nach dem Start selbst verschieben.
 - Fenster werden über *Pfad der EXE + Fensterklasse* erkannt (inkl. Normalisierung für Versions-Ordner wie `app-1.0.x` oder `WindowsApps`), bei generischen Klassen oder mehrdeutigen Treffern zusätzlich über den Titel.
 - **Multi-Monitor und Per-Monitor-DPI v2.** Fehlt der gespeicherte Monitor (z. B. Display abgesteckt), landet das Fenster vollständig sichtbar im Arbeitsbereich des Hauptmonitors.
@@ -54,16 +54,14 @@ Dunkel und hell werden automatisch nach der Windows-Einstellung gewählt. *(Beis
 
 ## Download und Installation
 
-Das aktuelle Release ist **[WindowKeeper 0.1.1](https://github.com/Strugglechen1337/WindowKeeper/releases/tag/v0.1.1)**.
+Das aktuelle Release finden Sie immer unter **[Releases → Latest](https://github.com/Strugglechen1337/WindowKeeper/releases/latest)**.
 
-1. [`WindowKeeper.exe`](https://github.com/Strugglechen1337/WindowKeeper/releases/download/v0.1.1/WindowKeeper.exe) herunterladen (zur Prüfung zusätzlich [`WindowKeeper.exe.sha256`](https://github.com/Strugglechen1337/WindowKeeper/releases/download/v0.1.1/WindowKeeper.exe.sha256)).
-   Auf **Windows on ARM** (z. B. Snapdragon X) stattdessen die native `WindowKeeper-arm64.exe` mit `WindowKeeper-arm64.exe.sha256` aus dem jeweiligen Release laden (ab Version 0.2.0).
+1. [`WindowKeeper.exe`](https://github.com/Strugglechen1337/WindowKeeper/releases/latest/download/WindowKeeper.exe) herunterladen (zur Prüfung zusätzlich [`WindowKeeper.exe.sha256`](https://github.com/Strugglechen1337/WindowKeeper/releases/latest/download/WindowKeeper.exe.sha256)).
+   Auf **Windows on ARM** (z. B. Snapdragon X) stattdessen die native [`WindowKeeper-arm64.exe`](https://github.com/Strugglechen1337/WindowKeeper/releases/latest/download/WindowKeeper-arm64.exe) mit [`WindowKeeper-arm64.exe.sha256`](https://github.com/Strugglechen1337/WindowKeeper/releases/latest/download/WindowKeeper-arm64.exe.sha256).
 2. Die EXE in einen **beschreibbaren Ordner** legen (z. B. `C:\Tools\WindowKeeper\`).
 3. Starten und im **Infobereich der Taskleiste** nachsehen (ggf. hinter dem Pfeil „Ausgeblendete Symbole“). Beim ersten Start erscheint ein Hinweis.
 
-SHA256 von `WindowKeeper.exe` in v0.1.1: `ab3d54692894d9a4b0fcdc39e9e88efa4ec3e742ec127bc7bb5c8637dcc5f831`
-
-Neuere Versionen finden Sie unter [Releases](https://github.com/Strugglechen1337/WindowKeeper/releases). Entwicklungsstände ohne Release liegen weiterhin als Artefakt **`WindowKeeper`** auf dem Tab [Actions](https://github.com/Strugglechen1337/WindowKeeper/actions/workflows/ci.yml) (GitHub-Login nötig).
+Entwicklungsstände ohne Release liegen weiterhin als Artefakt **`WindowKeeper`** auf dem Tab [Actions](https://github.com/Strugglechen1337/WindowKeeper/actions/workflows/ci.yml) (GitHub-Login nötig).
 
 Die EXE ist nicht code-signiert; Windows SmartScreen kann deshalb beim ersten Start warnen.
 
@@ -133,7 +131,7 @@ first_run_done = false        # wird automatisch gepflegt
 - **Fenster mit Administratorrechten werden nicht erfasst.** Das geht nur, wenn WindowKeeper ebenfalls erhöht läuft.
 - **Die Oberfläche braucht OpenGL 2.0** (praktisch jeder Grafiktreiber, aber nicht in jeder Remote-/VM-Sitzung). Ohne läuft WindowKeeper im Tray weiter und meldet das.
 - **UWP-Apps** und manche andere Programme positionieren sich nach dem Start selbst und ignorieren die Wiederherstellung.
-- **Programme werden nicht gestartet.** Läuft ein gemerktes Programm nicht, passiert nichts (ein automatisches Starten ist bewusst nicht implementiert).
+- **Programme werden nur beim Start von WindowKeeper geöffnet** (abschaltbar, global und pro Fenster). *Layout wiederherstellen* startet nichts.
 - **Ignorieren oder Löschen?** *Ignorieren* schließt ein Fenster dauerhaft von Speichern und Wiederherstellen aus. *Löschen* entfernt nur den Eintrag; ein noch offenes Fenster wird beim nächsten Speichern wieder aufgenommen.
 - Es gibt ein Layout pro Rechner-Konfiguration. Gespeichert wird nur auf Wunsch, ein Verschieben durch Windows (z. B. nach dem Abstecken eines Monitors) ändert das gespeicherte Layout also nicht.
 
@@ -161,7 +159,7 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```
 
-Die Tray-App selbst baut nur unter Windows. Die CI (`.github/workflows/ci.yml`) lädt die gebaute EXE zusätzlich als Artefakt `WindowKeeper` hoch. Ein Release (wie [v0.1.1](https://github.com/Strugglechen1337/WindowKeeper/releases/tag/v0.1.1)) entsteht, wenn ein Tag `vX.Y.Z` gepusht wird; der Workflow baut x64 und nativ ARM64 (Runner `windows-11-arm`) und lädt `WindowKeeper.exe`, `WindowKeeper-arm64.exe` sowie die jeweilige `.sha256` hoch. Der Selbst-Updater wählt automatisch die Datei zur eigenen Architektur.
+Die Tray-App selbst baut nur unter Windows. Die CI (`.github/workflows/ci.yml`) lädt die gebaute EXE zusätzlich als Artefakt `WindowKeeper` hoch. Ein Release entsteht, wenn ein Tag `vX.Y.Z` gepusht wird; der Workflow baut x64 und nativ ARM64 (Runner `windows-11-arm`) und lädt `WindowKeeper.exe`, `WindowKeeper-arm64.exe` sowie die jeweilige `.sha256` hoch. Der Selbst-Updater wählt automatisch die Datei zur eigenen Architektur.
 
 ### Screenshots neu erzeugen
 
@@ -175,7 +173,6 @@ Der Windows-Build ist davon unberührt (das Feature ist standardmäßig aus und 
 
 ## Ideen für die Zukunft
 
-- Optional die gespeicherten Anwendungen selbst automatisch starten (aktuell bewusst **nicht** implementiert).
 - Mehrere benannte Layouts / ein Layout pro Monitor-Konfiguration.
 
 ## Lizenz
