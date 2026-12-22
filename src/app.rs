@@ -83,6 +83,7 @@ const ID_QUIT: usize = 1006;
 const ID_LAYOUTS: usize = 2000;
 
 const EVENT_SYSTEM_MOVESIZEEND: u32 = 0x000B;
+const EVENT_SYSTEM_MINIMIZEEND: u32 = 0x0017;
 const EVENT_OBJECT_DESTROY: u32 = 0x8001;
 const EVENT_OBJECT_SHOW: u32 = 0x8002;
 const EVENT_OBJECT_HIDE: u32 = 0x8003;
@@ -129,6 +130,8 @@ struct Verify {
     confirmed: bool,
     /// It left its target after that and was moved back.
     moved_back: bool,
+    /// Whether it is minimized is up to the user.
+    keep_state: bool,
 }
 
 /// A new window waiting for its entry (or for its app to react).
@@ -170,6 +173,12 @@ struct App {
     /// Worst fit of the active layout to the monitors since it was applied. If
     /// it fits better again, the windows have to be put back.
     fit: Fit,
+    /// Windows that could not be put back (completely) because they were
+    /// minimized, hidden, on another desktop or not responding. They follow as
+    /// soon as they show up.
+    later: HashSet<isize>,
+    /// Layout the user chose or saved last with these monitors.
+    chosen: HashMap<Vec<String>, String>,
 }
 
 thread_local! {
@@ -324,6 +333,8 @@ pub fn run() {
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             update_retries: 0,
             fit: Fit::No,
+            later: HashSet::new(),
+            chosen: HashMap::new(),
         };
         APP.with(|a| *a.borrow_mut() = Some(app));
 
@@ -345,7 +356,7 @@ pub fn run() {
                         app.layouts.active.label()
                     );
                 }
-                let n = restore(app);
+                let n = restore(app, false);
                 log_info!("Start-Wiederherstellung: {n} Fenster");
             } else {
                 adopt(app);
@@ -629,7 +640,7 @@ fn on_command(hwnd: HWND, id: usize, tries: usize) {
         },
         id if id >= ID_LAYOUTS => {
             with_app(|app| {
-                let n = switch_layout(app, id - ID_LAYOUTS);
+                let n = switch_layout(app, id - ID_LAYOUTS, false);
                 balloon(app, &switched_text(app, n));
             });
         }
@@ -778,7 +789,7 @@ fn handle_ui_command(cmd: UiCommand) {
         UiCommand::SwitchLayout(name) => {
             with_app(|app| {
                 if let Some(i) = app.layouts.index_of(&name) {
-                    let n = switch_layout(app, i);
+                    let n = switch_layout(app, i, false);
                     b.notify(switched_text(app, n));
                 }
             });
@@ -799,7 +810,12 @@ fn handle_ui_command(cmd: UiCommand) {
         }
         UiCommand::RenameLayout(name) => {
             with_app(|app| {
+                let old = app.layouts.active.label().to_string();
                 if app.layouts.rename(&name) {
+                    let new = app.layouts.active.label();
+                    for n in app.chosen.values_mut().filter(|n| **n == old) {
+                        *n = new.to_string();
+                    }
                     write_layout(app);
                 } else {
                     b.notify("Dieser Name ist nicht möglich.");
@@ -865,7 +881,7 @@ fn restore_entry(app: &mut App, id: &EntryRef) {
         ));
         return;
     };
-    if place(app, live[li].hwnd, idx, &mons) {
+    if place(app, live[li].hwnd, idx, &mons, false) {
         mark_restored(app);
         b.notify(format!("Fenster von „{name}“ wiederhergestellt."));
     } else {
@@ -934,6 +950,7 @@ unsafe extern "system" fn win_event_proc(
 fn install_hooks(app: &mut App) {
     for ev in [
         EVENT_SYSTEM_MOVESIZEEND,
+        EVENT_SYSTEM_MINIMIZEEND,
         EVENT_OBJECT_DESTROY,
         EVENT_OBJECT_SHOW,
         EVENT_OBJECT_HIDE,
@@ -966,15 +983,22 @@ fn on_win_event(app: &mut App, event: u32, id: isize) {
                 queue(app, id, Pending::at(now + Duration::from_millis(600)));
             }
         }
+        EVENT_SYSTEM_MINIMIZEEND => {
+            if app.later.contains(&id) {
+                queue(app, id, Pending::at(now + Duration::from_millis(150)));
+            }
+        }
         EVENT_SYSTEM_MOVESIZEEND => {
             // The user took over this window.
             app.handled.insert(id);
+            app.later.remove(&id);
             app.pending.remove(&id);
             app.verify.remove(&id);
         }
         EVENT_OBJECT_DESTROY | EVENT_OBJECT_HIDE => {
             if event == EVENT_OBJECT_DESTROY {
                 app.handled.remove(&id);
+                app.later.remove(&id);
                 app.layouts.retain_windows(|w| w != id);
             }
             app.pending.remove(&id);
@@ -1019,9 +1043,11 @@ fn snapshot(app: &mut App) -> usize {
     let ids: Vec<isize> = live.iter().map(|l| l.hwnd).collect();
     let entries: Vec<Entry> = live.into_iter().map(|l| l.entry).collect();
     app.handled.extend(&ids);
+    app.later.retain(|id| !ids.contains(id));
     let layout = &mut app.layouts.active;
     layout.capture(&ids, entries, &mons, logger::now_secs());
     app.fit = layout.fit(&mons);
+    remember_choice(app, &mons);
     write_layout(app);
     mark_saved(app);
     refresh_watch_timers(app);
@@ -1067,7 +1093,10 @@ fn refresh_watch_timers(app: &mut App) {
 
 /// Put a window at the place of a saved entry and keep an eye on it. Returns
 /// false if Windows refuses (e.g. windows of elevated apps).
-fn place(app: &mut App, id: isize, entry: usize, mons: &[MonitorDesc]) -> bool {
+///
+/// With `keep_state` a minimized window stays minimized, an open one stays open
+/// and full screen stays full screen.
+fn place(app: &mut App, id: isize, entry: usize, mons: &[MonitorDesc], keep_state: bool) -> bool {
     app.handled.insert(id);
     let certain = app
         .layouts
@@ -1079,11 +1108,23 @@ fn place(app: &mut App, id: isize, entry: usize, mons: &[MonitorDesc]) -> bool {
         .active
         .claims
         .insert(id, Assigned { entry, certain });
-    let placement = app.layouts.active.windows[entry].placement.clone();
+    let mut placement = app.layouts.active.windows[entry].placement.clone();
+    if keep_state {
+        if winapi::is_full_screen(id, mons) {
+            app.pending.remove(&id);
+            return false;
+        }
+        placement = placement.keeping(winapi::is_minimized(id));
+    }
     match winapi::apply(id, &placement, mons) {
         Applied::Done => {
             app.pending.remove(&id);
-            schedule_verify(app, id, placement);
+            if keep_state && placement.state == ShowState::Minimized {
+                // Some apps open at the place they had before, and the size may
+                // be off on a monitor with another scaling: check again then.
+                app.later.insert(id);
+            }
+            schedule_verify(app, id, placement, keep_state);
             true
         }
         Applied::Busy => {
@@ -1095,6 +1136,9 @@ fn place(app: &mut App, id: isize, entry: usize, mons: &[MonitorDesc]) -> bool {
             if p.busy <= BUSY_RETRIES {
                 p.due = Instant::now() + Duration::from_secs(1);
                 queue(app, id, p);
+                if keep_state {
+                    app.later.insert(id);
+                }
             }
             true
         }
@@ -1118,13 +1162,14 @@ fn queue(app: &mut App, id: isize, p: Pending) {
 }
 
 fn restore_manually(app: &mut App) -> usize {
-    let n = restore(app);
+    let n = restore(app, false);
     log_info!("Manuelle Wiederherstellung: {n} Fenster");
     n
 }
 
 /// Apply the saved layout to all matching windows. Returns how many were applied.
-fn restore(app: &mut App) -> usize {
+/// For `keep_state` see [`place`].
+fn restore(app: &mut App, keep_state: bool) -> usize {
     let mons = winapi::monitors();
     app.fit = app.layouts.active.fit(&mons);
     if mons.is_empty() || app.layouts.active.is_empty() {
@@ -1132,13 +1177,17 @@ fn restore(app: &mut App) -> usize {
     }
     let live = winapi::enumerate(&mons);
     let handles: Vec<isize> = live.iter().map(|l| l.hwnd).collect();
+    app.later.extend(&app.handled);
+    app.later
+        .retain(|id| !handles.contains(id) && winapi::exists(*id));
+    app.handled.retain(|id| handles.contains(id));
     let ids: Vec<_> = live.iter().map(|l| l.entry.identity.clone()).collect();
     let layout = &app.layouts.active;
     let matches = layout.restore_plan_claimed(&ids, &layout.known_claims(&handles));
     let mut n = 0;
     for (l, m) in live.iter().zip(&matches) {
         if let Some(si) = m {
-            n += usize::from(place(app, l.hwnd, *si, &mons));
+            n += usize::from(place(app, l.hwnd, *si, &mons, keep_state));
         }
     }
     if n > 0 {
@@ -1149,13 +1198,16 @@ fn restore(app: &mut App) -> usize {
 }
 
 /// Activate another layout and arrange the windows. Returns their number.
-fn switch_layout(app: &mut App, i: usize) -> usize {
+fn switch_layout(app: &mut App, i: usize, automatic: bool) -> usize {
     if app.layouts.switch(i) {
         app.verify.clear();
         write_layout(app);
         refresh_watch_timers(app);
     }
-    let n = restore(app);
+    if !automatic {
+        remember_choice(app, &winapi::monitors());
+    }
+    let n = restore(app, automatic);
     log_info!(
         "Layout „{}“ aktiviert: {n} Fenster",
         app.layouts.active.label()
@@ -1165,11 +1217,37 @@ fn switch_layout(app: &mut App, i: usize) -> usize {
 
 // -------------------------------------------------------------- monitors ----
 
-/// The layout to change to because it suits the monitors better, if any.
+/// Identifies a set of monitors, whatever their order and resolution.
+fn monitor_key(mons: &[MonitorDesc]) -> Vec<String> {
+    let id = |m: &MonitorDesc| {
+        if m.device_id.is_empty() {
+            m.gdi_name.clone()
+        } else {
+            m.device_id.clone()
+        }
+    };
+    let mut key: Vec<String> = mons.iter().map(id).collect();
+    key.sort();
+    key
+}
+
+/// The user wants the active layout with these monitors.
+fn remember_choice(app: &mut App, mons: &[MonitorDesc]) {
+    let name = app.layouts.active.label().to_string();
+    app.chosen.insert(monitor_key(mons), name);
+}
+
+/// The layout to change to because of the monitors, if any: the one the user
+/// chose with them before, else the one that suits them best.
 fn better_layout(app: &App, mons: &[MonitorDesc]) -> Option<usize> {
-    app.layouts
-        .best_for(mons)
-        .filter(|&i| app.cfg.follow_monitors && i != app.layouts.position)
+    if !app.cfg.follow_monitors {
+        return None;
+    }
+    app.chosen
+        .get(&monitor_key(mons))
+        .and_then(|name| app.layouts.index_of(name))
+        .or_else(|| app.layouts.best_for(mons))
+        .filter(|&i| i != app.layouts.position)
 }
 
 /// A monitor was attached, removed or changed.
@@ -1177,8 +1255,11 @@ fn on_display_change(app: &mut App) {
     let fit = app.layouts.active.fit(&winapi::monitors());
     if fit < app.fit {
         app.fit = fit;
-        // Windows takes care of the windows of a removed monitor.
-        app.verify.clear();
+        if app.cfg.follow_monitors {
+            // Windows takes care of the windows of a removed monitor. They are
+            // put back when it returns.
+            app.verify.clear();
+        }
     }
     unsafe {
         SetTimer(app.hwnd, TIMER_DISPLAY, DISPLAY_SETTLE_MS, None);
@@ -1197,10 +1278,10 @@ fn on_display_settled(app: &mut App) {
     }
     let mons = winapi::monitors();
     if let Some(best) = better_layout(app, &mons) {
-        let n = switch_layout(app, best);
+        let n = switch_layout(app, best, true);
         balloon(app, &switched_text(app, n));
     } else if app.layouts.active.fit(&mons) > app.fit {
-        let n = restore(app);
+        let n = restore(app, true);
         log_info!("Monitore gewechselt: {n} Fenster wiederhergestellt");
     } else {
         log_info!("Monitore gewechselt: nichts zu tun");
@@ -1225,7 +1306,7 @@ fn adopt(app: &mut App) {
 }
 
 /// Re-check a restored window a few times and re-apply if the app moved it.
-fn schedule_verify(app: &mut App, hwnd: isize, placement: Placement) {
+fn schedule_verify(app: &mut App, hwnd: isize, placement: Placement, keep_state: bool) {
     if app.verify.is_empty() {
         unsafe {
             SetTimer(app.hwnd, TIMER_VERIFY, 500, None);
@@ -1238,9 +1319,11 @@ fn schedule_verify(app: &mut App, hwnd: isize, placement: Placement) {
             due,
             done: 0,
             busy: 0,
+            // Opened by the user from now on: leave it open.
+            confirmed: keep_state && placement.state == ShowState::Minimized,
             placement,
-            confirmed: false,
             moved_back: false,
+            keep_state,
         },
     );
 }
@@ -1292,6 +1375,9 @@ fn verify_window(
         let e = &app.layouts.active.windows[entry];
         log_info!("Fenster neu zugeordnet: {}", e.identity.title);
         v.placement = e.placement.clone();
+        if v.keep_state {
+            v.placement = v.placement.keeping(winapi::is_minimized(id));
+        }
         v.confirmed = false;
         v.moved_back = false;
         reassigned = true;
@@ -1347,11 +1433,12 @@ fn plan_for(app: &App, live: &[winapi::Live]) -> Vec<Option<usize>> {
     let claims: Vec<Claim> = live
         .iter()
         .map(|l| {
-            if !app.handled.contains(&l.hwnd) {
-                return Claim::Free;
-            }
+            let new = !app.handled.contains(&l.hwnd);
             match app.layouts.active.claims.get(&l.hwnd) {
-                Some(a) if !a.certain && app.verify.contains_key(&l.hwnd) => Claim::Soft(a.entry),
+                Some(a) if !a.certain && (new || app.verify.contains_key(&l.hwnd)) => {
+                    Claim::Soft(a.entry)
+                }
+                None if new => Claim::Free,
                 a => Claim::Settled(a.map(|a| a.entry)),
             }
         })
@@ -1393,7 +1480,8 @@ fn process_pending(app: &mut App) {
             match found.and_then(|i| matches[i]) {
                 Some(si) => {
                     let first = app.pending.get(&id).is_none_or(|p| p.busy == 0);
-                    if place(app, id, si, &mons) {
+                    let keep_state = app.later.remove(&id);
+                    if place(app, id, si, &mons, keep_state) {
                         restored_any = true;
                         if first {
                             log_info!(
@@ -1408,6 +1496,7 @@ fn process_pending(app: &mut App) {
                         // Not part of the layout. Without this it would jump away
                         // as soon as another window frees an entry.
                         app.handled.insert(id);
+                        app.later.remove(&id);
                     }
                 }
             }
@@ -1453,6 +1542,7 @@ fn scan_unhandled(app: &mut App) {
         return;
     }
     app.handled.retain(|&id| winapi::exists(id));
+    app.later.retain(|&id| winapi::exists(id));
     app.layouts.retain_windows(winapi::exists);
     let new = winapi::new_windows(|id| app.handled.contains(&id) || app.pending.contains_key(&id));
     if !new.is_empty() {

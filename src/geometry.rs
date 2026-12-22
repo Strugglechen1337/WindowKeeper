@@ -124,6 +124,29 @@ pub struct Placement {
     pub monitor: MonitorRef,
 }
 
+impl Placement {
+    /// The same place for a window that stays minimized or open as it is now.
+    pub fn keeping(&self, minimized: bool) -> Placement {
+        let mut p = self.clone();
+        match (self.state, minimized) {
+            (ShowState::Normal | ShowState::Maximized, true) => {
+                p.restore_maximized = self.state == ShowState::Maximized;
+                p.state = ShowState::Minimized;
+            }
+            (ShowState::Minimized, false) => {
+                p.state = if self.restore_maximized {
+                    ShowState::Maximized
+                } else {
+                    ShowState::Normal
+                };
+                p.restore_maximized = false;
+            }
+            _ => {}
+        }
+        p
+    }
+}
+
 /// Result of resolving a saved placement against the current monitors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolved {
@@ -256,6 +279,27 @@ mod tests {
             rect,
             monitor: MonitorRef::from_desc(m),
         }
+    }
+
+    #[test]
+    fn keeping_changes_only_the_state() {
+        use ShowState::*;
+        let m = mon("A", true, 0, 96);
+        let p = |state, restore_maximized| Placement {
+            state,
+            restore_maximized,
+            ..placement(&m, Rect::new(10, 20, 300, 200))
+        };
+        // Minimized by the user: opens again the way it was saved.
+        assert_eq!(p(Normal, false).keeping(true), p(Minimized, false));
+        assert_eq!(p(Maximized, false).keeping(true), p(Minimized, true));
+        // Opened by the user.
+        assert_eq!(p(Minimized, false).keeping(false), p(Normal, false));
+        assert_eq!(p(Minimized, true).keeping(false), p(Maximized, false));
+        // Nothing to change.
+        assert_eq!(p(Minimized, true).keeping(true), p(Minimized, true));
+        assert_eq!(p(Maximized, false).keeping(false), p(Maximized, false));
+        assert_eq!(p(Normal, false).keeping(false), p(Normal, false));
     }
 
     #[test]

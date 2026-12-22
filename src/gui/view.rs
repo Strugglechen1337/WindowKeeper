@@ -162,7 +162,12 @@ impl View {
     fn sync(&mut self, ctx: &egui::Context) {
         let v = self.bridge.version();
         if v != self.snap_version {
-            self.snap = self.bridge.snapshot();
+            let new = self.bridge.snapshot();
+            if new.active != self.snap.active || new.entries != self.snap.entries {
+                // The list in the clean-up panel is out of date.
+                self.clean_up = false;
+            }
+            self.snap = new;
             self.snap_version = v;
             if let Some(n) = &self.snap.notice {
                 if n.seq != self.notice_seen {

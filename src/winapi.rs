@@ -39,11 +39,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongW,
     GetWindowPlacement, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow,
     IsIconic, IsWindow, IsWindowVisible, IsZoomed, SendMessageTimeoutW, SetWindowPlacement,
-    SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_OWNER, SET_WINDOW_POS_FLAGS, SMTO_ABORTIFHUNG,
-    SMTO_BLOCK, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SW_SHOWMAXIMIZED,
-    SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WINDOWPLACEMENT,
-    WINDOWPLACEMENT_FLAGS, WM_NULL, WPF_RESTORETOMAXIMIZED, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW,
+    SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, SET_WINDOW_POS_FLAGS,
+    SMTO_ABORTIFHUNG, SMTO_BLOCK, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
+    SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WINDOWPLACEMENT,
+    WINDOWPLACEMENT_FLAGS, WM_NULL, WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
 /// A tracked live window together with its current saved-form entry.
@@ -519,6 +519,32 @@ pub fn is_minimized(id: isize) -> bool {
     unsafe { IsIconic(hwnd_from(id)).as_bool() }
 }
 
+/// True for a window that covers a whole monitor, such as a video, a slide show
+/// or a game.
+pub fn is_full_screen(id: isize, mons: &[MonitorDesc]) -> bool {
+    let hwnd = hwnd_from(id);
+    unsafe {
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let mut r = RECT::default();
+        if style & WS_CAPTION.0 == WS_CAPTION.0
+            || IsIconic(hwnd).as_bool()
+            || GetWindowRect(hwnd, &mut r).is_err()
+        {
+            return false;
+        }
+        let r = to_rect(&r);
+        // Maximized windows without a title bar only cover monitors without a taskbar.
+        let zoomed = IsZoomed(hwnd).as_bool();
+        mons.iter().any(|m| {
+            let covers = r.x <= m.rect.x
+                && r.y <= m.rect.y
+                && r.x + r.w >= m.rect.x + m.rect.w
+                && r.y + r.h >= m.rect.y + m.rect.h;
+            covers && !(zoomed && m.work == m.rect)
+        })
+    }
+}
+
 fn to_ws_rect(r: &Rect, off: (i32, i32)) -> RECT {
     RECT {
         left: r.x - off.0,
@@ -568,7 +594,15 @@ fn is_at(hwnd: HWND, p: &Placement, rect: &Rect, mons: &[MonitorDesc]) -> bool {
                         .zip(monitor_for_rect(rect, mons))
                         .is_some_and(|(a, b)| a.gdi_name == b.gdi_name)
             }
-            ShowState::Minimized => IsIconic(hwnd).as_bool(),
+            // Also where it opens again.
+            ShowState::Minimized => {
+                IsIconic(hwnd).as_bool()
+                    && placement_of(hwnd).is_some_and(|wp| {
+                        let max = wp.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0;
+                        max == p.restore_maximized
+                            && wp.rcNormalPosition == to_ws_rect(rect, workspace_offset(mons))
+                    })
+            }
         }
     }
 }

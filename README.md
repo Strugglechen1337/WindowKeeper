@@ -139,7 +139,7 @@ first_run_done = false        # wird automatisch gepflegt
 - **UWP-Apps** und manche andere Programme positionieren sich nach dem Start selbst und ignorieren die Wiederherstellung.
 - **Programme werden nur beim Start von WindowKeeper geöffnet** (abschaltbar, global und pro Fenster). *Layout wiederherstellen* startet nichts.
 - **Ignorieren oder Löschen?** *Ignorieren* schließt ein Fenster dauerhaft von Speichern und Wiederherstellen aus. *Löschen* entfernt nur den Eintrag; ein noch offenes Fenster wird beim nächsten Speichern wieder aufgenommen.
-- **An- und Abdocken:** Damit WindowKeeper das richtige Layout findet, speichern Sie es einmal mit den jeweiligen Monitoren. Gibt es für die angeschlossenen Monitore kein passendes Layout, bleibt alles, wie Windows es angeordnet hat.
+- **An- und Abdocken:** Damit WindowKeeper das richtige Layout findet, speichern Sie es einmal mit den jeweiligen Monitoren. Gibt es für die angeschlossenen Monitore kein passendes Layout, bleibt alles, wie Windows es angeordnet hat. Minimierte Fenster bleiben dabei minimiert, geöffnete offen, und Vollbild wird nicht angetastet.
 - Gespeichert wird nur auf Wunsch, ein Verschieben durch Windows (z. B. nach dem Abstecken eines Monitors) ändert das gespeicherte Layout also nicht.
 
 ## Aus dem Quellcode bauen
