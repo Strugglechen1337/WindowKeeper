@@ -2,6 +2,7 @@
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// `data/` folder next to the given executable.
 pub fn data_dir_for(exe: &Path) -> PathBuf {
@@ -39,12 +40,24 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
         f.write_all(data)?;
         f.sync_all()?;
     }
-    if std::fs::rename(&tmp, path).is_err() {
-        // Windows: rename onto an existing file can fail transiently.
-        let _ = std::fs::remove_file(path);
-        std::fs::rename(&tmp, path)?;
+    // Virus scanners and backup tools can lock the file for a moment. Try again
+    // and never remove the old file: it is the only good copy until then.
+    retry(|| std::fs::rename(&tmp, path), |_| true)
+}
+
+/// Run `f` a few times within about half a second while `again` accepts the
+/// error (for files that are locked only briefly).
+pub fn retry<T>(
+    mut f: impl FnMut() -> io::Result<T>,
+    again: impl Fn(&io::Error) -> bool,
+) -> io::Result<T> {
+    for _ in 0..5 {
+        match f() {
+            Err(e) if again(&e) => std::thread::sleep(Duration::from_millis(100)),
+            r => return r,
+        }
     }
-    Ok(())
+    f()
 }
 
 #[cfg(test)]
@@ -69,6 +82,11 @@ mod tests {
         write_atomic(&f, b"1").unwrap();
         write_atomic(&f, b"22").unwrap();
         assert_eq!(std::fs::read(&f).unwrap(), b"22");
+        // A failed write leaves the old content alone.
+        let dir = d.join("b.json");
+        std::fs::create_dir_all(dir.join("x")).unwrap();
+        assert!(write_atomic(&dir, b"3").is_err());
+        assert!(dir.join("x").is_dir());
         std::fs::remove_dir_all(&base).ok();
     }
 }

@@ -1,5 +1,5 @@
 //! Demo entry point for `examples/export_screenshots.rs` (feature
-//! `screenshots`, non-Windows). It wraps the real [`View`] so that the
+//! `screenshots`). It wraps the real [`View`] so that the
 //! screenshots show exactly the GUI a Windows user sees. The demo view is
 //! marked "Beispieldaten" so sample data is never mistaken for live data.
 

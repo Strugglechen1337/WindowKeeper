@@ -96,6 +96,20 @@ impl MonitorRef {
             && self.gdi_name.eq_ignore_ascii_case(&m.gdi_name)
             && (self.adapter.is_empty() || self.adapter == m.adapter)
     }
+
+    /// Whether `m` is a monitor of the same model. The device path changes with
+    /// the port or docking station.
+    pub fn same_model(&self, m: &MonitorDesc) -> bool {
+        match (monitor_model(&self.device_id), monitor_model(&m.device_id)) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => false,
+        }
+    }
+}
+
+/// Model part of a device interface path: `\\?\DISPLAY#DEL40F5#5&2a...` -> `DEL40F5`.
+fn monitor_model(device_id: &str) -> Option<&str> {
+    device_id.split('#').nth(1).filter(|m| !m.is_empty())
 }
 
 /// Saved placement of a window.
@@ -144,12 +158,24 @@ pub fn is_reachable(r: &Rect, work: &Rect) -> bool {
     iw >= r.w.min(120) && ih >= r.h.min(60) && r.y >= work.y - 16 && r.y <= work.bottom() - 40
 }
 
-/// Find the saved monitor among the attached ones.
+/// Find the saved monitor among the attached ones. Without an exact match a
+/// monitor of the same model counts as well (the one closest to the saved
+/// position).
 pub fn find_monitor<'a>(
     saved: &MonitorRef,
     monitors: &'a [MonitorDesc],
 ) -> Option<&'a MonitorDesc> {
-    monitors.iter().find(|m| saved.matches(m))
+    if let Some(m) = monitors.iter().find(|m| saved.matches(m)) {
+        return Some(m);
+    }
+    monitors
+        .iter()
+        .filter(|m| saved.same_model(m))
+        .min_by_key(|m| {
+            let dx = i64::from(m.work.x) - i64::from(saved.work.x);
+            let dy = i64::from(m.work.y) - i64::from(saved.work.y);
+            dx * dx + dy * dy
+        })
 }
 
 /// Monitor that contains most of `r` (nearest one if there is no overlap).
@@ -332,6 +358,35 @@ mod tests {
         m2.device_id.clear();
         saved.gdi_name = "\\\\.\\DISPLAY9".into();
         assert!(!saved.matches(&m2));
+    }
+
+    #[test]
+    fn same_model_on_another_port_is_found() {
+        let id = |model: &str, uid: u32| format!(r"\\?\DISPLAY#{model}#5&2a&UID{uid}#{{guid}}");
+        let panel = mon(&id("LAP0001", 1), true, 0, 96);
+        let saved = [
+            placement(
+                &mon(&id("DEL40F5", 10), false, 1920, 96),
+                Rect::new(2000, 10, 500, 400),
+            ),
+            placement(
+                &mon(&id("DEL40F5", 11), false, 3840, 96),
+                Rect::new(3900, 10, 500, 400),
+            ),
+        ];
+        // Same two monitors at another dock: new ids, same arrangement.
+        let now = [
+            mon(&id("DEL40F5", 21), false, 3840, 96),
+            panel.clone(),
+            mon(&id("DEL40F5", 20), false, 1920, 96),
+        ];
+        for p in &saved {
+            let r = resolve(p, &now).unwrap();
+            assert!(r.monitor_found);
+            assert_eq!(r.rect, p.rect);
+        }
+        // Another model never counts.
+        assert!(!resolve(&saved[0], &[panel]).unwrap().monitor_found);
     }
 
     #[test]

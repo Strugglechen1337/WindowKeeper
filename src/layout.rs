@@ -1,10 +1,11 @@
-//! Persisted layout: saved window placements and the merge logic.
+//! One saved layout: window placements, the merge logic, undo and clean-up.
 
-use crate::geometry::Placement;
-use crate::matching::{match_windows, match_windows_claimed, same_group, Claim, Identity};
+use crate::geometry::{MonitorDesc, MonitorRef, Placement};
+use crate::matching::{
+    canonical_exe_key, group_key, match_windows, match_windows_claimed, Claim, Identity,
+};
 use serde::{Deserialize, Serialize};
-use std::io;
-use std::path::Path;
+use std::collections::HashMap;
 
 fn default_true() -> bool {
     true
@@ -28,23 +29,109 @@ pub struct Entry {
     pub launch: bool,
 }
 
+/// Points to one saved entry. Two windows can have the same identity (e.g. two
+/// Explorer windows of one folder), so the position is needed as well.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryRef {
+    pub index: usize,
+    pub identity: Identity,
+}
+
+/// Saved entry a window was assigned to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Assigned {
+    pub entry: usize,
+    /// Known for sure, because the entry was saved from this very window.
+    pub certain: bool,
+}
+
+/// What was done to a layout (and can be undone).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Change {
+    Save,
+    CleanUp,
+    Delete,
+}
+
+/// The state before the last change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Undo {
+    pub change: Change,
+    /// The change was undone already: this state brings it back.
+    #[serde(default)]
+    pub redo: bool,
+    pub saved_at: u64,
+    pub monitors: Vec<MonitorRef>,
+    pub windows: Vec<Entry>,
+}
+
+/// How well a layout suits the attached monitors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Fit {
+    /// At least one of its monitors is missing.
+    No,
+    /// All its monitors are there, but others as well.
+    Partly,
+    /// Same monitor models, but connected differently (other dock or port).
+    SameModels,
+    Exact,
+}
+
+/// Entries without an open window.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Unused {
+    /// The app has other windows open, so this one is really gone.
+    pub gone: Vec<EntryRef>,
+    /// The app is not open at all.
+    pub closed: Vec<EntryRef>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Layout {
     pub version: u32,
+    /// Empty for the first layout until the user names it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// Unix seconds of the last save (0 = unknown, e.g. from an old version).
+    #[serde(default)]
+    pub saved_at: u64,
+    /// Monitors attached at the last save (empty in files of old versions).
+    #[serde(default)]
+    pub monitors: Vec<MonitorRef>,
     #[serde(default)]
     pub windows: Vec<Entry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo: Option<Undo>,
+    /// Entry each open window (by handle) was assigned to.
+    #[serde(skip)]
+    pub claims: HashMap<isize, Assigned>,
 }
 
 impl Default for Layout {
     fn default() -> Self {
         Self {
             version: 1,
+            name: String::new(),
+            saved_at: 0,
+            monitors: Vec::new(),
             windows: Vec::new(),
+            undo: None,
+            claims: HashMap::new(),
         }
     }
 }
 
 impl Layout {
+    /// Name shown to the user.
+    pub fn label(&self) -> &str {
+        if self.name.is_empty() {
+            "Standard"
+        } else {
+            &self.name
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.windows.is_empty()
     }
@@ -60,6 +147,44 @@ impl Layout {
     /// Index of the entry with exactly this identity.
     pub fn position_of(&self, identity: &Identity) -> Option<usize> {
         self.windows.iter().position(|e| &e.identity == identity)
+    }
+
+    /// Index of the referenced entry, also if the list changed in between.
+    pub fn find(&self, r: &EntryRef) -> Option<usize> {
+        match self.windows.get(r.index) {
+            Some(e) if e.identity == r.identity => Some(r.index),
+            _ => self.position_of(&r.identity),
+        }
+    }
+
+    /// Turn launching on or off for an application. All its entries share the
+    /// setting: the app is started once, no matter how many windows it had.
+    pub fn set_launch(&mut self, idx: usize, launch: bool) {
+        let Some(key) = self.exe_key(idx) else {
+            return;
+        };
+        for e in &mut self.windows {
+            if canonical_exe_key(&e.identity.exe_path) == key {
+                e.launch = launch;
+            }
+        }
+    }
+
+    fn exe_key(&self, idx: usize) -> Option<String> {
+        self.windows
+            .get(idx)
+            .map(|e| canonical_exe_key(&e.identity.exe_path))
+    }
+
+    /// Launch setting for a new window of an already known application.
+    fn inherited_launch(&self, exe_path: &str) -> bool {
+        let key = canonical_exe_key(exe_path);
+        let mut known = self
+            .windows
+            .iter()
+            .filter(|e| !e.ignored && canonical_exe_key(&e.identity.exe_path) == key)
+            .peekable();
+        known.peek().is_none() || known.any(|e| e.launch)
     }
 
     /// For every live window the saved entry to restore it to. Ignored
@@ -94,64 +219,291 @@ impl Layout {
     /// anything changed.
     pub fn merge(&mut self, live: Vec<Entry>) -> bool {
         let before = self.windows.clone();
-        let ids: Vec<Identity> = live.iter().map(|e| e.identity.clone()).collect();
-        let matches = match_windows(&self.identities(), &ids);
-        for (entry, m) in live.into_iter().zip(matches) {
-            match m {
-                Some(si) if self.windows[si].ignored => {}
-                Some(si) => {
-                    let launch = self.windows[si].launch;
-                    self.windows[si] = Entry {
-                        ignored: false,
-                        launch,
-                        ..entry
-                    }
-                }
-                None => self.windows.push(entry),
-            }
-        }
-        self.trim();
+        let claims = vec![Claim::Free; live.len()];
+        self.merge_claimed(live, &claims);
         self.windows != before
     }
 
-    /// Enforce the per-group and total caps, dropping the oldest entries.
-    fn trim(&mut self) {
-        let mut i = 0;
-        while i < self.windows.len() {
-            let id = self.windows[i].identity.clone();
-            let group: Vec<usize> = (0..self.windows.len())
-                .filter(|&j| same_group(&self.windows[j].identity, &id))
-                .collect();
-            if group.len() > MAX_PER_GROUP {
-                // Drop the oldest entry, preferring ones that are not ignored.
-                let victim = group
-                    .iter()
-                    .copied()
-                    .find(|&j| !self.windows[j].ignored)
-                    .unwrap_or(group[0]);
-                self.windows.remove(victim);
-            } else {
-                i += 1;
+    /// [`Self::merge`] that respects existing assignments. Returns the entry
+    /// every live window belongs to now.
+    pub fn merge_claimed(&mut self, live: Vec<Entry>, claims: &[Claim]) -> Vec<Option<usize>> {
+        let ids: Vec<Identity> = live.iter().map(|e| e.identity.clone()).collect();
+        let matches = match_windows_claimed(&self.identities(), &ids, claims);
+        let mut owner = Vec::with_capacity(live.len());
+        for (entry, m) in live.into_iter().zip(matches) {
+            let idx = m.unwrap_or(self.windows.len());
+            match self.windows.get_mut(idx) {
+                Some(e) if e.ignored => {}
+                Some(e) => {
+                    e.identity = entry.identity;
+                    e.placement = entry.placement;
+                }
+                None => {
+                    let launch = entry.launch && self.inherited_launch(&entry.identity.exe_path);
+                    self.windows.push(Entry { launch, ..entry });
+                }
+            }
+            owner.push(idx);
+        }
+        let kept = self.trim(&owner);
+        owner
+            .into_iter()
+            .map(|i| kept.iter().position(|&k| k == i))
+            .collect()
+    }
+
+    /// Enforce the per-group and total caps. Drops the oldest entries first,
+    /// but ignored entries and those of open windows (`live`) only if there is
+    /// no other choice. Returns the previous indices of the remaining entries.
+    fn trim(&mut self, live: &[usize]) -> Vec<usize> {
+        let n = self.windows.len();
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|&i| {
+            let ignored = self.windows[i].ignored;
+            (ignored || live.contains(&i), ignored, i)
+        });
+        let mut groups: HashMap<(String, String), usize> = HashMap::new();
+        let keys: Vec<_> = self
+            .windows
+            .iter()
+            .map(|e| group_key(&e.identity))
+            .collect();
+        for k in &keys {
+            *groups.entry(k.clone()).or_default() += 1;
+        }
+        let mut drop = vec![false; n];
+        for &i in &order {
+            if let Some(count) = groups.get_mut(&keys[i]).filter(|c| **c > MAX_PER_GROUP) {
+                *count -= 1;
+                drop[i] = true;
             }
         }
-        while self.windows.len() > MAX_TOTAL {
-            let victim = self.windows.iter().position(|e| !e.ignored).unwrap_or(0);
-            self.windows.remove(victim);
+        let excess = drop
+            .iter()
+            .filter(|d| !**d)
+            .count()
+            .saturating_sub(MAX_TOTAL);
+        let rest: Vec<usize> = order
+            .into_iter()
+            .filter(|&i| !drop[i])
+            .take(excess)
+            .collect();
+        for i in rest {
+            drop[i] = true;
+        }
+        let mut i = 0;
+        self.windows.retain(|_| {
+            i += 1;
+            !drop[i - 1]
+        });
+        (0..n).filter(|&i| !drop[i]).collect()
+    }
+
+    /// Take over the open windows (`ids` are their handles) as the new state.
+    pub fn capture(&mut self, ids: &[isize], live: Vec<Entry>, monitors: &[MonitorDesc], now: u64) {
+        let before = self.state(Change::Save);
+        let known = self.known_claims(ids);
+        let owners = self.merge_claimed(live, &known);
+        self.claims = ids
+            .iter()
+            .zip(owners)
+            .filter_map(|(&id, entry)| {
+                let certain = true;
+                entry.map(|entry| (id, Assigned { entry, certain }))
+            })
+            .collect();
+        self.monitors = monitors.iter().map(MonitorRef::from_desc).collect();
+        self.saved_at = now;
+        if !before.windows.is_empty() && before.windows != self.windows {
+            self.undo = Some(before);
         }
     }
 
-    pub fn load(path: &Path) -> io::Result<Layout> {
-        let text = std::fs::read_to_string(path)?;
-        serde_json::from_str(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    /// What is known about open windows when the user saves or restores: only
+    /// assignments from the last save are certain, all others may be corrected.
+    pub fn known_claims(&self, ids: &[isize]) -> Vec<Claim> {
+        ids.iter()
+            .map(|id| match self.claims.get(id) {
+                Some(a) if a.certain => Claim::Settled(Some(a.entry)),
+                Some(a) => Claim::Soft(a.entry),
+                None => Claim::Free,
+            })
+            .collect()
     }
 
-    pub fn to_json(&self) -> String {
-        serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".into())
+    fn state(&self, change: Change) -> Undo {
+        Undo {
+            change,
+            redo: false,
+            saved_at: self.saved_at,
+            monitors: self.monitors.clone(),
+            windows: self.windows.clone(),
+        }
     }
 
-    pub fn save(&self, path: &Path) -> io::Result<()> {
-        crate::paths::write_atomic(path, self.to_json().as_bytes())
+    /// Remove entries; assignments to later entries move up.
+    pub fn remove(&mut self, gone: &[usize], change: Change) {
+        if gone.is_empty() {
+            return;
+        }
+        let before = self.state(change);
+        let mut i = 0;
+        self.windows.retain(|_| {
+            i += 1;
+            !gone.contains(&(i - 1))
+        });
+        self.claims.retain(|_, a| {
+            let keep = !gone.contains(&a.entry);
+            a.entry -= gone.iter().filter(|&&g| g < a.entry).count();
+            keep
+        });
+        self.undo = Some(before);
     }
+
+    /// Go back to the state before the last change. Calling it again brings the
+    /// change back.
+    pub fn undo(&mut self) -> bool {
+        let Some(mut u) = self.undo.take() else {
+            return false;
+        };
+        std::mem::swap(&mut self.windows, &mut u.windows);
+        std::mem::swap(&mut self.monitors, &mut u.monitors);
+        std::mem::swap(&mut self.saved_at, &mut u.saved_at);
+        let moved = moved_entries(&u.windows, &self.windows, u.change);
+        self.claims.retain(|_, a| {
+            a.certain = false;
+            let new = moved.get(a.entry).copied().flatten();
+            a.entry = new.unwrap_or_default();
+            new.is_some()
+        });
+        u.redo = !u.redo;
+        self.undo = Some(u);
+        true
+    }
+
+    /// Entries whose windows are not open. `open` are the handles of all open
+    /// windows, `live` the identities of those among them that can be read, and
+    /// `unclear` the programs with windows that cannot be read at the moment
+    /// (busy, on another virtual desktop): their entries are never listed.
+    pub fn unused(
+        &self,
+        ids: &[isize],
+        live: &[Identity],
+        open: impl Fn(isize) -> bool,
+        unclear: &[String],
+    ) -> Unused {
+        let mut used: Vec<bool> = self.windows.iter().map(|e| e.ignored).collect();
+        let found = match_windows_claimed(&self.identities(), live, &self.known_claims(ids));
+        let claimed = self.claims.iter().filter(|(&id, _)| open(id));
+        for i in found
+            .into_iter()
+            .flatten()
+            .chain(claimed.map(|(_, a)| a.entry))
+        {
+            if let Some(u) = used.get_mut(i) {
+                *u = true;
+            }
+        }
+        let keys = |paths: &mut dyn Iterator<Item = &String>| -> Vec<String> {
+            paths.map(|p| canonical_exe_key(p)).collect()
+        };
+        let running = keys(&mut live.iter().map(|l| &l.exe_path));
+        let unclear = keys(&mut unclear.iter());
+        let mut out = Unused::default();
+        for (index, e) in self.windows.iter().enumerate().filter(|(i, _)| !used[*i]) {
+            let key = canonical_exe_key(&e.identity.exe_path);
+            let r = EntryRef {
+                index,
+                identity: e.identity.clone(),
+            };
+            if unclear.contains(&key) {
+                continue;
+            } else if running.contains(&key) {
+                out.gone.push(r);
+            } else {
+                out.closed.push(r);
+            }
+        }
+        out
+    }
+
+    /// Monitors this layout was saved with. Files of old versions do not have
+    /// them, so take those of the saved windows.
+    fn saved_monitors(&self) -> Vec<&MonitorRef> {
+        if !self.monitors.is_empty() {
+            return self.monitors.iter().collect();
+        }
+        let mut out: Vec<&MonitorRef> = Vec::new();
+        for e in self.windows.iter().filter(|e| !e.ignored) {
+            let m = &e.placement.monitor;
+            let known =
+                |o: &&MonitorRef| (&o.device_id, &o.gdi_name) == (&m.device_id, &m.gdi_name);
+            if !out.iter().any(known) {
+                out.push(m);
+            }
+        }
+        out
+    }
+
+    /// How well this layout suits the attached monitors.
+    pub fn fit(&self, monitors: &[MonitorDesc]) -> Fit {
+        let mut missing = self.saved_monitors();
+        let mut free: Vec<&MonitorDesc> = monitors.iter().collect();
+        if missing.is_empty() {
+            return Fit::No;
+        }
+        // Every saved monitor needs one of its own.
+        let mut pair = |same: fn(&MonitorRef, &MonitorDesc) -> bool| {
+            missing.retain(|s| match free.iter().position(|m| same(s, m)) {
+                Some(i) => {
+                    free.remove(i);
+                    false
+                }
+                None => true,
+            });
+            missing.is_empty()
+        };
+        let exact = pair(MonitorRef::matches);
+        let found = exact || pair(MonitorRef::same_model);
+        match (found, free.is_empty(), exact) {
+            (false, ..) => Fit::No,
+            (true, false, _) => Fit::Partly,
+            (true, true, false) => Fit::SameModels,
+            (true, true, true) => Fit::Exact,
+        }
+    }
+}
+
+/// New index of every entry in `was` after going to `now` by undoing (or
+/// redoing) a change.
+fn moved_entries(was: &[Entry], now: &[Entry], change: Change) -> Vec<Option<usize>> {
+    if change == Change::Save {
+        // Saving updates titles and appends, but leaves entries where they are.
+        return was
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                now.get(i)
+                    .filter(|n| group_key(&n.identity) == group_key(&e.identity))
+                    .map(|_| i)
+            })
+            .collect();
+    }
+    // Otherwise entries were only taken out (or put back in) somewhere.
+    let same = |a: &Entry, b: &Entry| a.identity == b.identity;
+    let mut out = vec![None; was.len()];
+    let (mut i, mut j) = (0, 0);
+    while i < was.len() && j < now.len() {
+        if same(&was[i], &now[j]) {
+            out[i] = Some(j);
+            (i, j) = (i + 1, j + 1);
+        } else if was.len() > now.len() {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -204,23 +556,197 @@ mod tests {
             let t = format!("{}{}", char::from(b'a' + (i % 26) as u8), "#".repeat(i));
             l.windows.push(entry(&t, i as i32));
         }
-        l.trim();
+        l.trim(&[]);
         assert_eq!(l.windows.len(), MAX_PER_GROUP);
         assert_eq!(l.windows[0].placement.rect.x, 5);
     }
 
     #[test]
-    fn json_roundtrip_and_file_io() {
+    fn open_windows_survive_the_cap() {
         let mut l = Layout::default();
-        l.merge(vec![entry("A", 1)]);
-        let back: Layout = serde_json::from_str(&l.to_json()).unwrap();
-        assert_eq!(l, back);
-        let dir = std::env::temp_dir().join(format!("wk-layout-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("layout.json");
-        l.save(&p).unwrap();
-        assert_eq!(Layout::load(&p).unwrap(), l);
-        std::fs::remove_dir_all(&dir).ok();
+        for i in 0..(MAX_PER_GROUP + 2) {
+            l.windows.push(entry(&"#".repeat(i + 1), i as i32));
+        }
+        // The oldest entry belongs to an open window.
+        assert_eq!(l.trim(&[0])[..2], [0, 3]);
+        assert_eq!(l.windows.len(), MAX_PER_GROUP);
+        assert_eq!(l.windows[0].placement.rect.x, 0);
+        assert_eq!(l.windows[1].placement.rect.x, 3);
+    }
+
+    #[test]
+    fn total_cap_is_enforced() {
+        let mut l = Layout::default();
+        for i in 0..(MAX_TOTAL + 3) {
+            let mut e = entry("T", i as i32);
+            e.identity.exe_path = format!("C:\\{i}.exe");
+            l.windows.push(e);
+        }
+        l.trim(&[]);
+        assert_eq!(l.windows.len(), MAX_TOTAL);
+        assert_eq!(l.windows[0].placement.rect.x, 3);
+    }
+
+    #[test]
+    fn same_identity_twice_is_told_apart() {
+        let mut l = Layout::default();
+        l.merge(vec![entry("Same", 1), entry("Same", 2)]);
+        let r = |index| EntryRef {
+            index,
+            identity: entry("Same", 0).identity,
+        };
+        assert_eq!(l.find(&r(1)), Some(1));
+        l.windows.remove(0);
+        // The list changed in between: fall back to the identity.
+        assert_eq!(l.find(&r(1)), Some(0));
+    }
+
+    #[test]
+    fn saving_keeps_known_windows_apart_after_title_changes() {
+        let mut l = Layout::default();
+        l.merge(vec![entry("Alpha", 1), entry("Beta", 2)]);
+        l.windows[0].ignored = true;
+        // Both windows changed their titles; by title alone they would swap.
+        let live = vec![entry("Beta", 10), entry("Alpha", 20)];
+        let claims = [Claim::Settled(Some(0)), Claim::Settled(Some(1))];
+        assert_eq!(l.merge_claimed(live, &claims), vec![Some(0), Some(1)]);
+        assert_eq!(l.windows[0].placement.rect.x, 1);
+        assert_eq!(l.windows[1].placement.rect.x, 20);
+    }
+
+    #[test]
+    fn launch_setting_belongs_to_the_app() {
+        let mut l = Layout::default();
+        let mut other = entry("O", 3);
+        other.identity.exe_path = "C:\\other.exe".into();
+        l.merge(vec![entry("A", 1), entry("B", 2), other]);
+        l.set_launch(1, false);
+        let flags: Vec<bool> = l.windows.iter().map(|e| e.launch).collect();
+        assert_eq!(flags, [false, false, true]);
+        // One more window of the same app does not turn it on again.
+        l.merge(vec![entry("A", 1), entry("B", 2), entry("C", 4)]);
+        assert!(!l.windows[3].launch);
+    }
+
+    fn titles(l: &Layout) -> Vec<&str> {
+        l.windows.iter().map(|e| &*e.identity.title).collect()
+    }
+
+    fn claim(l: &Layout, id: isize) -> Option<(usize, bool)> {
+        l.claims.get(&id).map(|a| (a.entry, a.certain))
+    }
+
+    #[test]
+    fn saving_can_be_undone_and_redone() {
+        let mut l = Layout::default();
+        l.capture(&[10, 11], vec![entry("A", 1), entry("B", 2)], &[], 100);
+        assert!(l.undo.is_none(), "nothing to go back to");
+        // Same windows with new titles and places, swapped order.
+        l.capture(&[11, 10], vec![entry("A", 5), entry("B", 6)], &[], 200);
+        assert_eq!(titles(&l), ["B", "A"]);
+        assert_eq!(claim(&l, 11), Some((1, true)));
+        let saved = l.windows.clone();
+        assert!(l.undo());
+        assert_eq!((titles(&l), l.saved_at), (vec!["A", "B"], 100));
+        assert_eq!(claim(&l, 11), Some((1, false)));
+        assert!(l.undo.as_ref().unwrap().redo);
+        assert!(l.undo());
+        assert_eq!((&l.windows, l.saved_at), (&saved, 200));
+        assert!(!l.undo.as_ref().unwrap().redo);
+        // Saving the same state again keeps the way back.
+        let undo = l.undo.clone();
+        l.capture(&[11, 10], vec![entry("A", 5), entry("B", 6)], &[], 300);
+        assert_eq!(l.undo, undo);
+        assert!(!Layout::default().undo());
+    }
+
+    #[test]
+    fn undo_follows_windows_with_new_titles() {
+        let mut l = Layout::default();
+        l.capture(&[10, 11], vec![entry("A", 1), entry("B", 2)], &[], 1);
+        l.capture(&[10, 11], vec![entry("New", 1), entry("B", 2)], &[], 2);
+        l.undo();
+        assert_eq!(claim(&l, 10), Some((0, false)));
+        assert_eq!(claim(&l, 11), Some((1, false)));
+    }
+
+    #[test]
+    fn removing_moves_assignments_and_can_be_undone() {
+        let mut l = Layout::default();
+        let live = ["A", "B", "C", "B"].map(|t| entry(t, 0)).to_vec();
+        l.capture(&[1, 2, 3, 4], live, &[], 1);
+        l.remove(&[2, 0], Change::CleanUp);
+        assert_eq!(titles(&l), ["B", "B"]);
+        assert_eq!(claim(&l, 2), Some((0, true)));
+        assert_eq!(claim(&l, 4), Some((1, true)));
+        assert_eq!((claim(&l, 1), claim(&l, 3)), (None, None));
+        assert_eq!(l.undo.as_ref().unwrap().change, Change::CleanUp);
+        l.undo();
+        assert_eq!(titles(&l), ["A", "B", "C", "B"]);
+        assert_eq!(claim(&l, 2), Some((1, false)));
+        assert_eq!(claim(&l, 4), Some((3, false)));
+        l.undo();
+        assert_eq!(titles(&l), ["B", "B"]);
+        assert_eq!(claim(&l, 2), Some((0, false)));
+        assert_eq!(claim(&l, 4), Some((1, false)));
+        let undo = l.undo.clone();
+        l.remove(&[], Change::Delete);
+        assert_eq!(l.undo, undo);
+    }
+
+    #[test]
+    fn unused_entries_are_found() {
+        let app = |exe: &str, title: &str| {
+            let mut e = entry(title, 0);
+            e.identity.exe_path = format!("C:\\{exe}.exe");
+            e
+        };
+        let mut l = Layout::default();
+        let all = vec![
+            app("web", "One"),
+            app("web", "Two"),
+            app("web", "Ignored"),
+            app("web", "Other desktop"),
+            app("mail", "Inbox"),
+            app("busy", "Busy"),
+        ];
+        l.capture(&[1, 2, 3, 4, 5, 6], all, &[], 1);
+        l.windows[2].ignored = true;
+        // Window 2 and the mail app were closed; 4 and 6 cannot be read.
+        let open = |id| [1, 4, 6].contains(&id);
+        let live = [app("web", "One").identity];
+        let refs = |v: &[EntryRef]| v.iter().map(|r| r.index).collect::<Vec<_>>();
+        let u = l.unused(&[1], &live, open, &[]);
+        assert_eq!((refs(&u.gone), refs(&u.closed)), (vec![1], vec![4]));
+        // Without assignments a program with unreadable windows is left out.
+        l.claims.clear();
+        let u = l.unused(&[1], &live, |id| id == 1, &["c:\\WEB.exe".into()]);
+        assert_eq!((refs(&u.gone), refs(&u.closed)), (vec![], vec![4, 5]));
+    }
+
+    #[test]
+    fn fit_of_old_layouts_uses_the_monitors_of_the_windows() {
+        let mon = |n: u32| MonitorDesc {
+            device_id: String::new(),
+            gdi_name: format!("\\\\.\\DISPLAY{n}"),
+            adapter: "A".into(),
+            rect: Rect::new(0, 0, 10, 10),
+            work: Rect::new(0, 0, 10, 10),
+            dpi: 96,
+            primary: true,
+        };
+        let mut l = Layout::default();
+        assert_eq!(l.fit(&[mon(1)]), Fit::No);
+        for n in [1, 2, 2] {
+            let mut e = entry("T", 0);
+            e.placement.monitor = MonitorRef::from_desc(&mon(n));
+            l.windows.push(e);
+        }
+        assert_eq!(l.fit(&[mon(1), mon(2)]), Fit::Exact);
+        assert_eq!(l.fit(&[mon(1), mon(2), mon(3)]), Fit::Partly);
+        assert_eq!(l.fit(&[mon(1)]), Fit::No);
+        l.monitors = vec![MonitorRef::from_desc(&mon(1))];
+        assert_eq!(l.fit(&[mon(1)]), Fit::Exact);
     }
 
     #[test]
@@ -273,7 +799,7 @@ mod tests {
             l.windows.push(entry(&t, i as i32));
         }
         l.windows[0].ignored = true;
-        l.trim();
+        l.trim(&[]);
         assert_eq!(l.windows.len(), MAX_PER_GROUP);
         assert!(l.windows[0].ignored);
         assert_eq!(l.windows[1].placement.rect.x, 2);

@@ -10,6 +10,7 @@ pub mod geometry;
 pub mod icon;
 pub mod launcher;
 pub mod layout;
+pub mod layouts;
 pub mod logger;
 pub mod matching;
 pub mod paths;

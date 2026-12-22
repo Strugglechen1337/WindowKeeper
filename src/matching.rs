@@ -93,10 +93,13 @@ pub fn canonical_class(class: &str) -> String {
     lower
 }
 
-/// True if both windows belong to the same application and window class.
-pub fn same_group(a: &Identity, b: &Identity) -> bool {
-    canonical_class(&a.class_name) == canonical_class(&b.class_name)
-        && canonical_exe_key(&a.exe_path) == canonical_exe_key(&b.exe_path)
+/// Application and window class; windows with the same key can stand in for
+/// each other. Compare keys instead of recomputing them for every pair.
+pub fn group_key(id: &Identity) -> (String, String) {
+    (
+        canonical_exe_key(&id.exe_path),
+        canonical_class(&id.class_name),
+    )
 }
 
 /// What is already known about the saved entry a live window belongs to.
@@ -134,6 +137,7 @@ pub fn match_windows_claimed(
 ) -> Vec<Option<usize>> {
     // Candidate pairs: (tier, score, live index, saved index).
     let mut pairs: Vec<(u8, usize, usize, usize)> = Vec::new();
+    let saved_keys: Vec<_> = saved.iter().map(group_key).collect();
     for (li, l) in live.iter().enumerate() {
         let claim = claims.get(li).copied().unwrap_or(Claim::Free);
         if let Claim::Settled(entry) = claim {
@@ -143,8 +147,9 @@ pub fn match_windows_claimed(
             continue;
         }
         let lt = norm_title(&l.title);
+        let key = group_key(l);
         for (si, s) in saved.iter().enumerate() {
-            if !same_group(s, l) {
+            if saved_keys[si] != key {
                 continue;
             }
             let st = norm_title(&s.title);

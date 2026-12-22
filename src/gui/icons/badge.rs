@@ -27,11 +27,27 @@ impl Icons {
         }
     }
 
-    pub fn get(&mut self, ctx: &egui::Context, exe_path: &str) -> Option<&TextureHandle> {
-        let key = exe_name(exe_path);
-        Some(self.textures.entry(key.clone()).or_insert_with(|| {
-            ctx.load_texture(format!("badge:{key}"), render(&key), TextureOptions::LINEAR)
-        }))
+    pub fn load<'a>(&mut self, ctx: &egui::Context, exe_paths: impl Iterator<Item = &'a str>) {
+        for path in exe_paths {
+            let key = exe_name(path);
+            self.textures.entry(key.clone()).or_insert_with(|| {
+                ctx.load_texture(format!("badge:{key}"), render(&key), TextureOptions::LINEAR)
+            });
+        }
+    }
+
+    pub fn icon(&self, exe_path: &str) -> Option<&TextureHandle> {
+        self.textures.get(&exe_name(exe_path))
+    }
+
+    pub fn name(&self, exe_path: &str) -> Option<&str> {
+        match exe_name(exe_path).as_str() {
+            "msedge.exe" => Some("Microsoft Edge"),
+            "notepad.exe" => Some("Editor"),
+            "explorer.exe" => Some("Windows-Explorer"),
+            "charmap.exe" => Some("Zeichentabelle"),
+            _ => None,
+        }
     }
 }
 
@@ -44,10 +60,10 @@ fn exe_name(path: &str) -> String {
 
 fn style(name: &str) -> ([f32; 3], [f32; 3], Glyph) {
     match name {
-        "firefox.exe" => ([255.0, 149.0, 0.0], [160.0, 40.0, 190.0], Glyph::Disc),
-        "code.exe" => ([38.0, 150.0, 235.0], [0.0, 90.0, 170.0], Glyph::Chevrons),
+        "msedge.exe" => ([255.0, 149.0, 0.0], [160.0, 40.0, 190.0], Glyph::Disc),
+        "notepad.exe" => ([38.0, 150.0, 235.0], [0.0, 90.0, 170.0], Glyph::Chevrons),
         "explorer.exe" => ([255.0, 210.0, 70.0], [240.0, 160.0, 20.0], Glyph::Folder),
-        "outlook.exe" => ([40.0, 140.0, 230.0], [0.0, 80.0, 170.0], Glyph::Envelope),
+        "charmap.exe" => ([40.0, 140.0, 230.0], [0.0, 80.0, 170.0], Glyph::Envelope),
         _ => ([120.0, 130.0, 150.0], [70.0, 80.0, 100.0], Glyph::Plain),
     }
 }

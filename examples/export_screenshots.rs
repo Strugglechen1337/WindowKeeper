@@ -1,8 +1,9 @@
 //! Renders the real overview GUI with clearly fake *sample data* and saves
 //! PNG screenshots (dark + light, all four pages) for the README.
 //!
-//! Needs the `screenshots` feature and an X display with OpenGL
-//! (see `scripts/export_screenshots.sh`, which starts Xvfb):
+//! Needs the `screenshots` feature. Runs on Windows (real fonts and icons, used
+//! for the README) and on Linux with an X display and OpenGL (see
+//! `scripts/export_screenshots.sh`, which starts Xvfb):
 //!
 //! ```text
 //! cargo run --example export_screenshots --features screenshots --release [OUT_DIR]
@@ -15,8 +16,9 @@ use eframe::egui::{self, ThemePreference};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use windowkeeper::config::SettingsEdit;
-use windowkeeper::geometry::{MonitorRef, Placement, Rect, ShowState};
+use windowkeeper::geometry::{MonitorDesc, MonitorRef, Placement, Rect, ShowState};
 use windowkeeper::gui::demo::{DemoPage, DemoView};
 use windowkeeper::layout::Entry;
 use windowkeeper::matching::Identity;
@@ -25,6 +27,8 @@ use windowkeeper::ui_model::{days_from_civil, Bridge, UpdateStatus};
 const WINDOW_SIZE: [f32; 2] = [1000.0, 680.0];
 /// Frames to let layout, fonts and textures settle before the screenshot.
 const WARMUP_FRAMES: u32 = 8;
+/// Time for the program icons, which are loaded in the background.
+const WARMUP_TIME: Duration = Duration::from_millis(600);
 const PAGES: [(DemoPage, &str); 4] = [
     (DemoPage::Overview, "overview"),
     (DemoPage::Windows, "windows"),
@@ -41,75 +45,92 @@ fn demo_time(h: i64, m: i64, s: i64) -> u64 {
     (days_from_civil(2026, 11, 26) * 86_400 + h * 3600 + m * 60 + s - 3600) as u64
 }
 
-/// Sample data: a 3440x1440 ultrawide with a 40 px taskbar.
+/// Sample data: a 3440x1440 ultrawide with a 40 px taskbar and a second monitor.
 fn demo_bridge() -> Arc<Bridge> {
-    let monitor = MonitorRef {
-        device_id: "DEMO".into(),
-        gdi_name: "\\\\.\\DISPLAY1".into(),
+    let monitor = |n: i32, x: i32, w: i32, h: i32| MonitorDesc {
+        device_id: format!("DEMO{n}"),
+        gdi_name: format!("\\\\.\\DISPLAY{n}"),
         adapter: "Beispiel".into(),
+        rect: Rect::new(x, 0, w, h),
+        work: Rect::new(x, 0, w, h - 40),
         dpi: 96,
-        work: Rect::new(0, 0, 3440, 1400),
+        primary: n == 1,
     };
-    let entry = |exe: &str, class: &str, title: &str, rect: Rect, ignored: bool| Entry {
+    let monitors = vec![monitor(1, 0, 3440, 1440), monitor(2, 3440, 1920, 1200)];
+    let entry = |exe: &str, title: &str, on: usize, state: ShowState, rect: Rect| Entry {
         identity: Identity {
             exe_path: exe.into(),
-            class_name: class.into(),
+            class_name: "Demo".into(),
             title: title.into(),
         },
         placement: Placement {
-            state: ShowState::Normal,
+            state,
             restore_maximized: false,
             rect,
-            monitor: monitor.clone(),
+            monitor: MonitorRef::from_desc(&monitors[on]),
         },
-        ignored,
+        ignored: false,
         launch: true,
     };
-    let entries = vec![
+    // Programs every Windows has, so that their real icons can be shown.
+    let edge = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
+    let normal = ShowState::Normal;
+    let mut entries = vec![
         entry(
-            "C:\\Program Files\\Mozilla Firefox\\firefox.exe",
-            "MozillaWindowClass",
-            "Startseite – Mozilla Firefox",
-            Rect::new(0, 0, 1100, 1400),
-            false,
+            edge,
+            "Startseite – Microsoft Edge",
+            0,
+            normal,
+            Rect::new(0, 0, 1500, 1400),
         ),
         entry(
-            "C:\\Users\\Marcel\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe",
-            "Chrome_WidgetWin_1",
-            "main.rs – windowkeeper – Visual Studio Code",
-            Rect::new(1100, 0, 1500, 1400),
-            false,
-        ),
-        entry(
-            "C:\\Program Files\\Microsoft Office\\root\\Office16\\OUTLOOK.EXE",
-            "rctrl_renwnd32",
-            "Posteingang – Outlook",
-            Rect::new(2600, 700, 840, 700),
-            true,
+            "C:\\Windows\\System32\\notepad.exe",
+            "Einkaufsliste – Editor",
+            0,
+            normal,
+            Rect::new(1500, 0, 1100, 1400),
         ),
         entry(
             "C:\\Windows\\explorer.exe",
-            "CabinetWClass",
-            "Dieser PC",
+            "Dokumente",
+            0,
+            normal,
             Rect::new(2600, 0, 840, 700),
-            false,
+        ),
+        entry(
+            "C:\\Windows\\System32\\charmap.exe",
+            "Zeichentabelle",
+            0,
+            normal,
+            Rect::new(2600, 700, 840, 700),
+        ),
+        entry(
+            edge,
+            "Kalender – Microsoft Edge",
+            1,
+            ShowState::Maximized,
+            Rect::new(3600, 100, 1200, 900),
         ),
     ];
+    entries[3].ignored = true;
     let bridge = Bridge::new(|| {});
     bridge.update(|s| {
         s.settings = SettingsEdit {
             launch_on_start: true,
             watch_always: true,
             restore_watch_minutes: 10,
+            follow_monitors: true,
             check_updates_on_start: true,
         };
         s.autostart = true;
-        s.watching = false;
+        s.watching = true;
         s.last_save_at = demo_time(9, 12, 40);
         s.last_restore_at = demo_time(8, 41, 12);
         s.last_update_check = demo_time(8, 41, 30);
         s.update = UpdateStatus::UpToDate;
+        s.layouts = ["Büro", "Zuhause", "Unterwegs"].map(String::from).to_vec();
         s.entries = entries;
+        s.monitors = monitors;
     });
     bridge
 }
@@ -125,6 +146,8 @@ struct Driver {
     steps: Vec<Step>,
     idx: usize,
     frames: u32,
+    since: Instant,
+    requested: bool,
     /// Number of finished screenshots (saved or failed).
     done: Arc<AtomicUsize>,
     errors: Arc<Mutex<Vec<String>>>,
@@ -140,10 +163,13 @@ impl eframe::App for Driver {
         if self.frames == 0 {
             ctx.set_theme(step.theme);
             self.view.set_page(step.page);
+            self.since = Instant::now();
+            self.requested = false;
         }
         eframe::App::ui(&mut self.view, ui, frame);
         self.frames += 1;
-        if self.frames == WARMUP_FRAMES {
+        if !self.requested && self.frames >= WARMUP_FRAMES && self.since.elapsed() >= WARMUP_TIME {
+            self.requested = true;
             let file = step.file.clone();
             let done = self.done.clone();
             let errors = self.errors.clone();
@@ -157,7 +183,7 @@ impl eframe::App for Driver {
                 done.fetch_add(1, Ordering::SeqCst);
             });
         }
-        if self.frames > WARMUP_FRAMES && self.done.load(Ordering::SeqCst) > self.idx {
+        if self.requested && self.done.load(Ordering::SeqCst) > self.idx {
             self.idx += 1;
             self.frames = 0;
         }
@@ -185,24 +211,22 @@ fn save_png(path: &Path, img: &egui::ColorImage) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
-/// App icon as PNG: 32 px original and a crisp 4x (nearest neighbour) copy.
+/// App icon as PNG in the original and in a large size.
 fn save_icons(dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let n = windowkeeper::icon::SIZE;
-    let px = windowkeeper::icon::rgba();
-    let small = dir.join("icon.png");
-    image::save_buffer(&small, &px, n, n, image::ColorType::Rgba8).map_err(|e| e.to_string())?;
-    let k = 4;
-    let mut big = Vec::with_capacity(px.len() * (k * k) as usize);
-    for y in 0..n * k {
-        for x in 0..n * k {
-            let i = (((y / k) * n + x / k) * 4) as usize;
-            big.extend_from_slice(&px[i..i + 4]);
-        }
-    }
-    let large = dir.join("icon-128.png");
-    image::save_buffer(&large, &big, n * k, n * k, image::ColorType::Rgba8)
-        .map_err(|e| e.to_string())?;
-    Ok(vec![small, large])
+    let sizes = [
+        (windowkeeper::icon::SIZE, "icon.png"),
+        (128, "icon-128.png"),
+    ];
+    sizes
+        .into_iter()
+        .map(|(n, file)| {
+            let path = dir.join(file);
+            let px = windowkeeper::icon::render(n);
+            image::save_buffer(&path, &px, n, n, image::ColorType::Rgba8)
+                .map_err(|e| e.to_string())?;
+            Ok(path)
+        })
+        .collect()
 }
 
 fn main() {
@@ -253,6 +277,8 @@ fn main() {
                 steps,
                 idx: 0,
                 frames: 0,
+                since: Instant::now(),
+                requested: false,
                 done: d,
                 errors: e,
             }))

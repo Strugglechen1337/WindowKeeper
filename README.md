@@ -21,7 +21,7 @@
 
 WindowKeeper ist eine kleine, **portable Windows-Tray-App**. Sie merkt sich Position, Größe, Zustand (normal/maximiert/minimiert) und Monitor Ihrer Anwendungsfenster und setzt sie nach dem Start oder Login automatisch wieder dorthin – praktisch bei Ultrawide- oder Mehrmonitor-Setups, an Docking-Stations oder wenn Windows nach dem Aufwachen alles durcheinandergewürfelt hat. Eine einzelne EXE, kein Installer, keine Registry-Einträge (außer dem optionalen Autostart).
 
-> **English in short:** WindowKeeper is a portable Windows tray app (single EXE, no installer) that remembers window positions, sizes and monitors and restores them at startup or login. It supports multiple monitors with per-monitor DPI v2, has a Windows 11 style overview GUI (German, light/dark), and a self-updater that verifies a SHA256 checksum. It can optionally start the saved apps at login (on by default, can be turned off globally or per window). Screenshots below show sample data.
+> **English in short:** WindowKeeper is a portable Windows tray app (single EXE, no installer) that remembers window positions, sizes and monitors and restores them at startup or login. It supports multiple monitors with per-monitor DPI v2, can keep several named layouts and picks the one that matches the attached monitors when you dock or undock, has a Windows 11 style overview GUI (German, light/dark), and a self-updater that verifies a SHA256 checksum. It can optionally start the saved apps at login (on by default, can be turned off globally or per window). Screenshots below show sample data.
 
 ## Screenshots
 
@@ -37,17 +37,20 @@ Dunkel und hell werden automatisch nach der Windows-Einstellung gewählt. *(Beis
 | ![Einstellungen, dunkel](docs/screenshots/settings-dark.png) | ![Info, dunkel](docs/screenshots/info-dark.png) |
 | ![Einstellungen, hell](docs/screenshots/settings-light.png) | ![Info, hell](docs/screenshots/info-light.png) |
 
-<sub>Die Bilder werden mit der echten Oberfläche unter Linux (Xvfb, Software-OpenGL) gerendert. Schrift (Source Sans Pro statt Segoe UI) und Programmsymbole (generierte Platzhalter statt der echten Symbole) weichen daher von Windows ab; die Daten sind frei erfunden. Neu erzeugen: <code>scripts/export_screenshots.sh</code>.</sub>
+<sub>Die Bilder zeigen die echte Oberfläche unter Windows; die Fenster darin sind frei erfunden. Neu erzeugen: siehe <a href="#screenshots-neu-erzeugen">Screenshots neu erzeugen</a>.</sub>
 
 ## Funktionen
 
 - **Portabel:** eine einzelne `WindowKeeper.exe`, Daten im Ordner `data/` daneben.
 - **Tray-App mit Autostart** (optional, per Schalter; schreibt nur `HKCU\...\Run`).
-- **Layout bewusst speichern:** Du legst mit *Layout jetzt speichern* fest, welcher Stand gilt. Es gibt kein automatisches Speichern, das einen guten Stand überschreiben könnte.
+- **Layout bewusst speichern:** Sie legen mit *Layout jetzt speichern* fest, welcher Stand gilt. Es gibt kein automatisches Speichern, das einen guten Stand überschreiben könnte.
+- **Mehrere Layouts:** z. B. eines fürs Büro, eines für zu Hause und eines für unterwegs. Umgeschaltet wird in der Übersicht oder im Tray-Menü.
+- **An- und Abdocken:** Ändern sich die Monitore, wählt WindowKeeper das Layout, das mit diesen Monitoren gespeichert wurde, und ordnet die Fenster neu an (abschaltbar). Das hilft auch, wenn Windows nach dem Aufwachen alles auf einen Monitor geschoben hat.
+- **Rückgängig:** Das letzte Speichern, Aufräumen oder Löschen lässt sich zurücknehmen.
 - **Automatisch wiederherstellen & optional Apps starten** beim Start/Login mit dem zuletzt gespeicherten Layout. Nicht laufende Apps aus dem Layout können automatisch zeitversetzt gestartet werden (global in den Einstellungen und pro Fenster unter *Fenster* schaltbar; System-Hosts und Systemwerkzeuge wie `explorer.exe`, Task-Manager oder Registrierungs-Editor werden übersprungen). Apps, die sich beim Login selbst starten, werden nicht doppelt geöffnet: WindowKeeper wartet nach dem Login kurz und prüft vor jedem Start erneut.
 - **Dauerhafte Beobachtung (optional, standardmäßig an):** Auch später am Tag geöffnete Fenster werden automatisch an ihren gespeicherten Platz gesetzt – inkl. Nachführung, falls Apps sich nach dem Start selbst verschieben.
 - Fenster werden über *Pfad der EXE + Fensterklasse* erkannt (inkl. Normalisierung für Versions-Ordner wie `app-1.0.x` oder `WindowsApps`), bei generischen Klassen oder mehrdeutigen Treffern zusätzlich über den Titel.
-- **Multi-Monitor und Per-Monitor-DPI v2.** Fehlt der gespeicherte Monitor (z. B. Display abgesteckt), landet das Fenster vollständig sichtbar im Arbeitsbereich des Hauptmonitors.
+- **Multi-Monitor und Per-Monitor-DPI v2.** Hängt derselbe Monitortyp an einem anderen Anschluss oder Dock, wird er wiedererkannt. Fehlt der gespeicherte Monitor ganz (z. B. Display abgesteckt), landet das Fenster vollständig sichtbar im Arbeitsbereich des Hauptmonitors.
 - **Übersicht (GUI)** auf Deutsch im Windows-11-Stil, hell/dunkel automatisch.
 - **Selbst-Updater** über GitHub Releases mit Pflicht-SHA256-Prüfung; installiert nie ohne Rückfrage.
 - Ignoriert werden Tool-Fenster, verdeckte („cloaked“) Fenster, UWP-Geisterfenster, hängende oder unsichtbare Fenster sowie WindowKeeper selbst.
@@ -69,12 +72,13 @@ Die EXE ist nicht code-signiert; Windows SmartScreen kann deshalb beim ersten St
 
 - **Öffnen:** Linksklick (oder Doppelklick) auf das Tray-Symbol oder im Rechtsklick-Menü **Übersicht öffnen**. Ist das Fenster schon offen, wird es nur nach vorn geholt.
 - **Schließen:** Das Schließen des Fensters beendet WindowKeeper **nicht** – die App läuft im Tray weiter. Beenden geht nur über das Tray-Menü.
-- **Übersicht:** Status, Zeitpunkt der letzten Speicherung/Wiederherstellung, Anzahl gemerkter und ignorierter Fenster, Schaltflächen *Layout speichern* / *Layout wiederherstellen*.
-- **Fenster:** Liste aller gemerkten Fenster (Programmsymbol, Datei, Titel, Position/Größe, Monitor, Zustand) mit Suche. Pro Eintrag:
+- **Übersicht:** Status, maßstäbliche Vorschau des gespeicherten Layouts auf den angeschlossenen Monitoren, Zeitpunkt der letzten Speicherung/Wiederherstellung, Schaltflächen *Layout speichern* / *Layout wiederherstellen*. Oben stehen Ihre Layouts: Ein Klick auf einen Namen schaltet um und ordnet die Fenster an, *+* speichert die aktuellen Positionen als neues Layout.
+- **Fenster:** Liste aller gemerkten Fenster (Programmsymbol und -name, Titel, Monitor, Position/Größe oder Zustand) mit Suche. *Aufräumen* zeigt Einträge, zu denen kein Fenster mehr offen ist, getrennt nach laufenden und geschlossenen Apps; entfernt wird erst nach Ihrer Auswahl. Pro Eintrag:
   - **Jetzt wiederherstellen** setzt nur dieses Fenster zurück (läuft das Programm nicht, erscheint ein Hinweis – es wird nichts gestartet).
   - **Ignorieren** lässt den Eintrag in der Liste (abgeblendet), aber er wird beim automatischen Wiederherstellen, bei *Layout wiederherstellen* und beim Speichern übersprungen bzw. nicht verändert.
+  - **Mitstarten** legt fest, ob die App beim Start von WindowKeeper geöffnet wird (gilt für alle Fenster der App).
   - **Löschen** entfernt den Eintrag nach Rückfrage. Ist das Fenster noch geöffnet, wird es beim nächsten Speichern erneut gemerkt – zum dauerhaften Ausschließen *Ignorieren* nutzen.
-- **Einstellungen:** Autostart, Beobachtung später Fenster, Update-Prüfung beim Start. Änderungen werden sofort in `data/config.toml` gespeichert.
+- **Einstellungen:** Autostart, Apps beim Start öffnen, Beobachtung später Fenster, Reaktion auf Monitorwechsel, Update-Prüfung beim Start. Änderungen werden sofort in `data/config.toml` gespeichert.
 - **Info:** Version, GitHub-Link, Lizenz und *Nach Updates suchen* (Installation nur nach Rückfrage, SHA256-Prüfung Pflicht).
 
 ### Tray-Menü
@@ -84,6 +88,7 @@ Die EXE ist nicht code-signiert; Windows SmartScreen kann deshalb beim ersten St
 | Übersicht öffnen | Öffnet die Oberfläche (auch per Linksklick auf das Symbol) |
 | Layout jetzt speichern | Speichert alle aktuellen Fensterpositionen; dieser Stand wird beim Start wiederhergestellt |
 | Layout jetzt wiederherstellen | Setzt gespeicherte Positionen sofort um |
+| Layout wechseln | Schaltet auf ein anderes Layout um (nur bei mehreren Layouts sichtbar) |
 | Mit Windows starten an/aus | Setzt/entfernt den Autostart-Eintrag |
 | Nach Updates suchen | Prüft sofort auf eine neue Version |
 | Beenden | Beendet WindowKeeper |
@@ -97,7 +102,7 @@ Alle Einstellungen und Daten liegen im Ordner `data/` **neben der EXE** (wird be
 | Datei | Inhalt |
 | --- | --- |
 | `data/config.toml` | Einstellungen (TOML) |
-| `data/layout.json` | Gespeichertes Fensterlayout (inkl. Ignorieren-Markierung) |
+| `data/layout.json` | Gespeicherte Fensterlayouts (inkl. Ignorieren-Markierung und Stand vor der letzten Änderung) |
 | `data/state.json` | Zeitpunkt der letzten Speicherung/Wiederherstellung |
 | `data/windowkeeper.log` | Logdatei (auf ca. 512 KB begrenzt, rotiert nach `.log.1`) |
 
@@ -109,6 +114,7 @@ Nichts wird unter `%APPDATA%` abgelegt. Ist der EXE-Ordner nicht beschreibbar, w
 launch_on_start = true        # gespeicherte Apps beim Start automatisch öffnen
 watch_always = true           # neu öffnende Fenster dauerhaft beobachten
 restore_watch_minutes = 10    # falls watch_always = false: Beobachtungsdauer nach Start (0 = aus)
+follow_monitors = true        # beim An- und Abdocken das passende Layout wiederherstellen
 check_updates_on_start = true # beim Start höchstens einmal täglich nach Updates suchen
 last_update_check = 0         # wird automatisch gepflegt
 first_run_done = false        # wird automatisch gepflegt
@@ -121,10 +127,10 @@ first_run_done = false        # wird automatisch gepflegt
 
 ## Updates
 
-- Beim Start prüft WindowKeeper höchstens **einmal pro Tag** auf eine neuere Version; „Nach Updates suchen“ prüft immer.
+- Beim Start prüft WindowKeeper höchstens **einmal pro Tag** auf eine neuere Version (ohne Internet, etwa weil das WLAN noch fehlt, versucht er es später erneut); „Nach Updates suchen“ prüft immer.
 - Es wird das Windows-Programm aus dem neuesten GitHub-Release geladen und gegen die veröffentlichte SHA256-Prüfsumme (`WindowKeeper.exe.sha256`) verifiziert. **Fehlt die Prüfsumme oder passt sie nicht, wird abgebrochen.**
 - Installiert wird **nie ohne Rückfrage** (Windows-Dialog auf Deutsch).
-- Ablauf: Die laufende EXE wird zu `WindowKeeper.exe.old` umbenannt, die neue an ihre Stelle gelegt und neu gestartet; die `.old`-Datei wird beim nächsten Start gelöscht.
+- Ablauf: Die laufende EXE wird zu `WindowKeeper.exe.old` umbenannt, die neue an ihre Stelle gelegt und neu gestartet; die `.old`-Datei wird beim nächsten Start gelöscht. Offene Fenster bleiben dabei, wo sie sind.
 
 ## FAQ und Einschränkungen
 
@@ -133,7 +139,8 @@ first_run_done = false        # wird automatisch gepflegt
 - **UWP-Apps** und manche andere Programme positionieren sich nach dem Start selbst und ignorieren die Wiederherstellung.
 - **Programme werden nur beim Start von WindowKeeper geöffnet** (abschaltbar, global und pro Fenster). *Layout wiederherstellen* startet nichts.
 - **Ignorieren oder Löschen?** *Ignorieren* schließt ein Fenster dauerhaft von Speichern und Wiederherstellen aus. *Löschen* entfernt nur den Eintrag; ein noch offenes Fenster wird beim nächsten Speichern wieder aufgenommen.
-- Es gibt ein Layout pro Rechner-Konfiguration. Gespeichert wird nur auf Wunsch, ein Verschieben durch Windows (z. B. nach dem Abstecken eines Monitors) ändert das gespeicherte Layout also nicht.
+- **An- und Abdocken:** Damit WindowKeeper das richtige Layout findet, speichern Sie es einmal mit den jeweiligen Monitoren. Gibt es für die angeschlossenen Monitore kein passendes Layout, bleibt alles, wie Windows es angeordnet hat.
+- Gespeichert wird nur auf Wunsch, ein Verschieben durch Windows (z. B. nach dem Abstecken eines Monitors) ändert das gespeicherte Layout also nicht.
 
 ## Aus dem Quellcode bauen
 
@@ -163,11 +170,13 @@ Die Tray-App selbst baut nur unter Windows. Die CI (`.github/workflows/ci.yml`) 
 
 ### Screenshots neu erzeugen
 
-Das optionale Feature `screenshots` baut die Oberfläche auch unter Linux (X11) und rendert sie mit erfundenen Beispieldaten:
+Das optionale Feature `screenshots` rendert die Oberfläche mit erfundenen Beispieldaten nach `docs/screenshots/`:
 
-```bash
-scripts/export_screenshots.sh   # startet Xvfb, rendert nach docs/screenshots/
+```powershell
+cargo run --example export_screenshots --features screenshots
 ```
+
+Unter Linux (X11) geht das mit `scripts/export_screenshots.sh`, dort allerdings mit Ersatzschrift und Platzhaltersymbolen.
 
 Der Windows-Build ist davon unberührt (das Feature ist standardmäßig aus und nur für Beispiel `export_screenshots` gedacht).
 

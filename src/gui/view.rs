@@ -3,13 +3,15 @@
 use super::icons::Icons;
 use super::theme::{self, palette, Palette};
 use crate::config::{SettingsEdit, WATCH_MINUTES_MAX};
+use crate::geometry::{self, ShowState};
 use crate::icon;
 use crate::launcher::is_launchable_exe;
-use crate::layout::Entry;
-use crate::matching::Identity;
+use crate::layout::{Entry, EntryRef};
+use crate::layouts::{name_is_usable, MAX_LAYOUTS, MAX_NAME};
 use crate::ui_model::{
-    exe_file_name, matches_filter, monitor_name, position_text, state_label, status_sentence,
-    Bridge, Snapshot, UiCommand, UpdateStatus, NOTICE_SECS,
+    entries_text, exe_file_name, layout_preview, matches_filter, monitor_name, position_text,
+    short_monitor_name, state_label, status_sentence, undo_label, Bridge, Snapshot, UiCommand,
+    UpdateStatus, NOTICE_SECS,
 };
 use crate::{APP_NAME, APP_VERSION};
 use eframe::egui::{
@@ -19,6 +21,18 @@ use eframe::egui::{
 use std::sync::Arc;
 
 const REPO_URL: &str = "https://github.com/Strugglechen1337/WindowKeeper";
+
+/// Titles listed per kind before cleaning up.
+const CLEAN_UP_LINES: usize = 5;
+
+/// Resolution of the app icon texture (shown with up to 56 points).
+const APP_ICON_PX: u32 = 128;
+
+// Segoe Fluent Icons / MDL2 Assets code points.
+const GLYPH_RESTORE: char = '\u{E777}';
+const GLYPH_DELETE: char = '\u{E74D}';
+const GLYPH_ADD: char = '\u{E710}';
+const GLYPH_RENAME: char = '\u{E70F}';
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -51,6 +65,14 @@ impl Page {
     }
 }
 
+/// What the user is doing with the list of layouts.
+#[derive(Clone)]
+enum LayoutEdit {
+    New(String),
+    Rename(String),
+    Delete,
+}
+
 pub struct View {
     bridge: Arc<Bridge>,
     set_phase: fn(bool),
@@ -58,7 +80,10 @@ pub struct View {
     snap_version: u64,
     page: Page,
     search: String,
-    confirm_delete: Option<Identity>,
+    confirm_delete: Option<EntryRef>,
+    layout_edit: Option<LayoutEdit>,
+    /// The clean-up panel is open.
+    clean_up: bool,
     /// Settings as edited in the UI / last sent / last seen from the tray.
     edit: SettingsEdit,
     last_sent: SettingsEdit,
@@ -83,14 +108,16 @@ impl View {
         let app_icon = ctx.load_texture(
             "app-icon",
             egui::ColorImage::from_rgba_unmultiplied(
-                [icon::SIZE as usize, icon::SIZE as usize],
-                &icon::rgba(),
+                [APP_ICON_PX as usize; 2],
+                &icon::render(APP_ICON_PX),
             ),
             TextureOptions::LINEAR,
         );
         let snap = bridge.snapshot();
         let snap_version = bridge.version();
         let settings = snap.settings;
+        // A notice from before the window was opened is old news.
+        let notice_seen = snap.notice.as_ref().map_or(0, |n| n.seq);
         set_phase(true);
         View {
             bridge,
@@ -100,13 +127,15 @@ impl View {
             page: Page::Overview,
             search: String::new(),
             confirm_delete: None,
+            layout_edit: None,
+            clean_up: false,
             edit: settings,
             last_sent: settings,
             seen_settings: settings,
             icons: Icons::new(ctx),
             has_icon_font,
             app_icon,
-            notice_seen: 0,
+            notice_seen,
             notice: None,
             first_frame: true,
             demo: false,
@@ -114,12 +143,12 @@ impl View {
     }
 
     /// Mark the view as showing sample data (screenshots only).
-    #[cfg(not(windows))]
+    #[cfg(feature = "screenshots")]
     pub fn set_demo(&mut self, demo: bool) {
         self.demo = demo;
     }
 
-    #[cfg(not(windows))]
+    #[cfg(feature = "screenshots")]
     pub fn set_page(&mut self, page: Page) {
         self.page = page;
     }
@@ -172,6 +201,13 @@ impl eframe::App for View {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         self.sync(&ctx);
+        self.icons.load(
+            &ctx,
+            self.snap
+                .entries
+                .iter()
+                .map(|e| e.identity.exe_path.as_str()),
+        );
         let p = palette(ui.visuals().dark_mode);
 
         egui::Panel::left("nav")
@@ -307,16 +343,42 @@ fn title(ui: &mut Ui, text: &str) {
 }
 
 fn card<R>(ui: &mut Ui, p: &Palette, fill: Color32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    card_with(ui, p, fill, Margin::same(16), add)
+}
+
+fn card_with<R>(
+    ui: &mut Ui,
+    p: &Palette,
+    fill: Color32,
+    margin: Margin,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
     Frame::new()
         .fill(fill)
         .stroke(Stroke::new(1.0, p.card_stroke))
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(16))
+        .inner_margin(margin)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add(ui)
         })
         .inner
+}
+
+/// Rounded button to choose one of several things.
+fn chip(ui: &mut Ui, p: &Palette, text: &str, selected: bool) -> egui::Response {
+    let (fill, stroke, text) = if selected {
+        (p.window, Stroke::new(1.0, p.accent), semibold(text, 14.0))
+    } else {
+        (p.control, Stroke::NONE, RichText::new(text))
+    };
+    ui.add(
+        Button::new(text.color(p.text))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(14))
+            .min_size(vec2(0.0, 28.0)),
+    )
 }
 
 fn dot(ui: &mut Ui, color: Color32) {
@@ -371,10 +433,23 @@ fn toggle(ui: &mut Ui, p: &Palette, on: &mut bool) -> egui::Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Square button with a symbol; shows the text instead without the icon font.
+fn icon_button(ui: &mut Ui, glyph: Option<char>, text: &str) -> egui::Response {
+    let button = match glyph {
+        Some(g) => Button::new(RichText::new(g).font(FontId::new(15.0, theme::icons_family()))),
+        None => Button::new(text),
+    };
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = vec2(8.0, 4.0);
+        ui.add(button.min_size(vec2(34.0, 30.0)))
+    })
+    .inner
+}
+
 /// One settings line: title + description on the left, control on the right.
 fn setting_row(ui: &mut Ui, p: &Palette, name: &str, desc: &str, control: impl FnOnce(&mut Ui)) {
     ui.horizontal(|ui| {
-        let left = (ui.available_width() - 200.0).max(160.0);
+        let left = (ui.available_width() - 100.0).max(160.0);
         ui.vertical(|ui| {
             ui.set_max_width(left);
             ui.label(semibold(name, 15.0));
@@ -398,10 +473,10 @@ impl View {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let s = &self.snap;
                 card(ui, p, p.card, |ui| {
+                    let s = &self.snap;
                     ui.horizontal(|ui| {
-                        dot(ui, if s.watching { p.warn } else { p.ok });
+                        dot(ui, p.ok);
                         ui.vertical(|ui| {
                             ui.label(semibold("WindowKeeper läuft", 18.0));
                             ui.add(
@@ -419,70 +494,297 @@ impl View {
                 });
                 ui.add_space(4.0);
 
-                let on_off = |b: bool| if b { "An" } else { "Aus" };
-                let tiles = [
-                    ("Gemerkte Fenster", s.entries.len().to_string(), p.text),
-                    ("Ignoriert", s.ignored_count().to_string(), p.text),
-                    (
-                        "Mit Windows starten",
-                        on_off(s.autostart).into(),
-                        if s.autostart { p.ok } else { p.weak },
-                    ),
-                    (
-                        "Apps beim Start",
-                        on_off(s.settings.launch_on_start).into(),
-                        if s.settings.launch_on_start {
-                            p.ok
-                        } else {
-                            p.weak
-                        },
-                    ),
-                ];
-                let per_row = if ui.available_width() >= 600.0 { 4 } else { 2 };
-                for chunk in tiles.chunks(per_row) {
-                    ui.columns(per_row, |cols| {
-                        for (col, (label, value, color)) in cols.iter_mut().zip(chunk) {
-                            card(col, p, p.card, |ui| {
-                                ui.label(RichText::new(*label).small().color(p.weak));
-                                ui.label(semibold(value.clone(), 24.0).color(*color));
-                            });
-                        }
-                    });
-                }
+                card(ui, p, p.card, |ui| self.layout_card(ui, p));
                 ui.add_space(4.0);
 
+                let on_off = |b: bool| if b { "An" } else { "Aus" };
+                let state = |on: bool| (on_off(on), if on { p.ok } else { p.weak });
+                let mut go_to_settings = false;
                 card(ui, p, p.card, |ui| {
-                    egui::Grid::new("times")
-                        .num_columns(2)
-                        .spacing([32.0, 10.0])
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("Zuletzt gespeichert").color(p.weak));
-                            ui.label(super::format_local(s.last_save_at));
-                            ui.end_row();
-                            ui.label(RichText::new("Zuletzt wiederhergestellt").color(p.weak));
-                            ui.label(super::format_local(s.last_restore_at));
-                            ui.end_row();
-                        });
+                    let s = &self.snap;
+                    ui.horizontal_wrapped(|ui| {
+                        for (label, on) in [
+                            ("Mit Windows starten", s.autostart),
+                            ("Apps beim Start öffnen", s.settings.launch_on_start),
+                        ] {
+                            let (text, color) = state(on);
+                            ui.label(RichText::new(label).color(p.weak));
+                            ui.label(semibold(text, 14.5).color(color));
+                            ui.add_space(18.0);
+                        }
+                        go_to_settings = ui.link("Ändern").clicked();
+                    });
                 });
-                ui.add_space(8.0);
-
-                let restorable = s.restorable_count();
-                let empty = s.entries.is_empty();
-                ui.horizontal(|ui| {
-                    if primary_button(ui, p, "Layout speichern", true).clicked() {
-                        self.bridge.send(UiCommand::SaveLayout);
-                    }
-                    let r = secondary_button(ui, "Layout wiederherstellen", restorable > 0);
-                    let r = if empty {
-                        r.on_disabled_hover_text("Es ist noch kein Layout gespeichert.")
-                    } else {
-                        r.on_disabled_hover_text("Alle Einträge sind ignoriert.")
-                    };
-                    if r.clicked() {
-                        self.bridge.send(UiCommand::RestoreAll);
-                    }
-                });
+                if go_to_settings {
+                    self.page = Page::Settings;
+                }
             });
+    }
+
+    /// The layouts to choose from, or the question about a name.
+    fn layout_list(&mut self, ui: &mut Ui, p: &Palette) {
+        let names = self.snap.layouts.clone();
+        let active = self.snap.active;
+        let Some(edit) = self.layout_edit.take() else {
+            let glyph = |g: char| self.has_icon_font.then_some(g);
+            let (add, rename, delete) =
+                (glyph(GLYPH_ADD), glyph(GLYPH_RENAME), glyph(GLYPH_DELETE));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(semibold("Layout", 17.0));
+                ui.add_space(6.0);
+                for (i, name) in names.iter().enumerate() {
+                    let r = chip(ui, p, name, i == active);
+                    let r = r.on_hover_text("Dieses Layout verwenden und die Fenster anordnen");
+                    if r.clicked() && i != active {
+                        self.bridge.send(UiCommand::SwitchLayout(name.clone()));
+                    }
+                }
+                ui.add_space(2.0);
+                if names.len() < MAX_LAYOUTS
+                    && icon_button(ui, add, "Neu")
+                        .on_hover_text(
+                            "Neues Layout: speichert die aktuellen Fensterpositionen unter \
+                             eigenem Namen, z. B. für einen anderen Arbeitsplatz",
+                        )
+                        .clicked()
+                {
+                    self.layout_edit = Some(LayoutEdit::New(String::new()));
+                }
+                if icon_button(ui, rename, "Umbenennen")
+                    .on_hover_text("Aktives Layout umbenennen")
+                    .clicked()
+                {
+                    let name = names.get(active).cloned().unwrap_or_default();
+                    self.layout_edit = Some(LayoutEdit::Rename(name));
+                }
+                if names.len() > 1
+                    && icon_button(ui, delete, "Löschen")
+                        .on_hover_text("Aktives Layout löschen")
+                        .clicked()
+                {
+                    self.layout_edit = Some(LayoutEdit::Delete);
+                }
+            });
+            return;
+        };
+
+        let mut done = None;
+        let mut cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut edit = edit;
+        ui.horizontal_wrapped(|ui| {
+            let (label, name, except) = match &mut edit {
+                LayoutEdit::New(name) => ("Neues Layout", name, None),
+                LayoutEdit::Rename(name) => ("Umbenennen", name, Some(active)),
+                LayoutEdit::Delete => {
+                    let name = names.get(active).cloned().unwrap_or_default();
+                    ui.label(RichText::new(format!("Layout „{name}“ löschen?")).color(p.danger));
+                    let yes = Button::new(RichText::new("Löschen").color(p.danger))
+                        .stroke(Stroke::new(1.0, p.danger));
+                    if ui.add(yes).clicked() {
+                        done = Some(UiCommand::DeleteLayout);
+                    }
+                    cancel |= ui.button("Abbrechen").clicked();
+                    return;
+                }
+            };
+            ui.label(semibold(label, 15.0));
+            let field = egui::TextEdit::singleline(name)
+                .hint_text("Name, z. B. Büro")
+                .char_limit(MAX_NAME)
+                .margin(Margin::symmetric(8, 5))
+                .desired_width(170.0);
+            let field = ui.add(field);
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if !field.has_focus() && !enter && ui.memory(|m| m.focused().is_none()) {
+                field.request_focus();
+            }
+            let ok = name_is_usable(&names, name, except);
+            let save = ui
+                .add_enabled(ok, Button::new("Speichern"))
+                .on_disabled_hover_text("Bitte einen Namen eingeben, den es noch nicht gibt.");
+            if ok && (enter || save.clicked()) {
+                let name = name.trim().to_string();
+                done = Some(match except {
+                    None => UiCommand::AddLayout(name),
+                    Some(_) => UiCommand::RenameLayout(name),
+                });
+            }
+            cancel |= ui.button("Abbrechen").clicked();
+        });
+        if let Some(cmd) = done {
+            self.bridge.send(cmd);
+        } else if !cancel {
+            self.layout_edit = Some(edit);
+        }
+    }
+
+    /// Button to take back the last change of the layout, if there is one.
+    fn undo_button(&self, ui: &mut Ui, height: f32) {
+        let Some((change, redo)) = self.snap.undo else {
+            return;
+        };
+        let hint = if redo {
+            "Die zurückgenommene Änderung wieder herstellen"
+        } else {
+            "Den gespeicherten Stand davor zurückholen. Die Fenster werden dabei nicht bewegt."
+        };
+        let button = Button::new(undo_label(change, redo)).min_size(vec2(0.0, height));
+        if ui.add(button).on_hover_text(hint).clicked() {
+            self.bridge.send(UiCommand::Undo);
+        }
+    }
+
+    /// Preview of the saved layout with the buttons to save and restore it.
+    fn layout_card(&mut self, ui: &mut Ui, p: &Palette) {
+        self.layout_list(ui, p);
+        let s = &self.snap;
+        let empty = s.entries.is_empty();
+        ui.add_space(4.0);
+        if empty {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Noch kein Layout gespeichert. Ordnen Sie Ihre Fenster so an, wie Sie sie \
+                         haben möchten, und klicken Sie auf „Layout speichern“.",
+                    )
+                    .color(p.weak),
+                )
+                .wrap(),
+            );
+        } else {
+            self.layout_map(ui, p);
+        }
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if primary_button(ui, p, "Layout speichern", true).clicked() {
+                self.bridge.send(UiCommand::SaveLayout);
+            }
+            let r = secondary_button(ui, "Layout wiederherstellen", s.restorable_count() > 0);
+            let r = r.on_disabled_hover_text(if empty {
+                "Es ist noch kein Layout gespeichert."
+            } else {
+                "Alle Einträge sind ignoriert."
+            });
+            if r.clicked() {
+                self.bridge.send(UiCommand::RestoreAll);
+            }
+            self.undo_button(ui, 34.0);
+        });
+        let ignored = match s.ignored_count() {
+            0 => String::new(),
+            n => format!(" ({n} ignoriert)"),
+        };
+        ui.label(
+            RichText::new(format!(
+                "{} Fenster{ignored}  ·  Gespeichert: {}  ·  Wiederhergestellt: {}",
+                s.entries.len(),
+                super::format_local(s.last_save_at),
+                super::format_local(s.last_restore_at)
+            ))
+            .small()
+            .color(p.weak),
+        );
+        if s.other_monitors {
+            ui.label(
+                RichText::new(
+                    "Dieses Layout wurde mit anderen Monitoren gespeichert. Für die jetzigen \
+                     können Sie oben mit „+“ ein eigenes anlegen.",
+                )
+                .small()
+                .color(p.text),
+            );
+        }
+    }
+
+    /// The attached monitors to scale with the saved windows on them.
+    fn layout_map(&self, ui: &mut Ui, p: &Palette) {
+        let s = &self.snap;
+        let Some(bounds) = s.monitors.iter().map(|m| m.rect).reduce(|a, b| {
+            let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+            let (r, t) = (a.right().max(b.right()), a.bottom().max(b.bottom()));
+            geometry::Rect::new(x, y, r - x, t - y)
+        }) else {
+            return;
+        };
+        let width = ui.available_width();
+        // Lower in a small window so that the buttons below stay in view.
+        let max_height = (ui.ctx().content_rect().height() - 370.0).clamp(80.0, 190.0);
+        let scale = (width / bounds.w.max(1) as f32).min(max_height / bounds.h.max(1) as f32);
+        let height = bounds.h as f32 * scale;
+        let (area, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+        let left = area.center().x - bounds.w as f32 * scale / 2.0;
+        let to_ui = |r: &geometry::Rect| {
+            let min = Pos2::new(
+                left + (r.x - bounds.x) as f32 * scale,
+                area.top() + (r.y - bounds.y) as f32 * scale,
+            );
+            Rect::from_min_size(min, vec2(r.w as f32, r.h as f32) * scale)
+        };
+        for m in &s.monitors {
+            let r = to_ui(&m.rect).shrink(1.5);
+            let painter = ui.painter();
+            painter.rect(
+                r,
+                5,
+                p.bg,
+                Stroke::new(1.0, p.weak.gamma_multiply(0.6)),
+                StrokeKind::Inside,
+            );
+        }
+        for (i, rect) in layout_preview(&s.entries, &s.monitors) {
+            let e = &s.entries[i];
+            let r = to_ui(&rect).intersect(area).shrink(2.5);
+            if !r.is_positive() {
+                continue;
+            }
+            let strength = if e.ignored { 0.35 } else { 1.0 };
+            let painter = ui.painter();
+            painter.rect(
+                r,
+                3,
+                p.window.gamma_multiply(strength),
+                Stroke::new(1.0, p.accent.gamma_multiply(0.7 * strength)),
+                StrokeKind::Inside,
+            );
+            // In the corner like a title bar, where other windows rarely cover it.
+            let size = (r.width().min(r.height()) - 8.0).min(20.0);
+            if let Some(icon) = self
+                .icons
+                .icon(&e.identity.exe_path)
+                .filter(|_| size >= 8.0)
+            {
+                painter.image(
+                    icon.id(),
+                    Rect::from_min_size(r.min + vec2(5.0, 5.0), vec2(size, size)),
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE.gamma_multiply(strength),
+                );
+            }
+            ui.interact(r, ui.scope_id().with(("map", i)), Sense::hover())
+                .on_hover_text(format!(
+                    "{}\n{}",
+                    self.program_name(e),
+                    e.identity.title.trim()
+                ));
+        }
+        if s.monitors.len() > 1 {
+            for m in &s.monitors {
+                let at = to_ui(&m.rect).center_bottom() - vec2(0.0, 8.0);
+                let name = short_monitor_name(&m.gdi_name);
+                let font = FontId::proportional(11.0);
+                let text = ui.painter().layout_no_wrap(name, font, p.text);
+                let rect = Align2::CENTER_BOTTOM.anchor_size(at, text.size());
+                let painter = ui.painter();
+                painter.rect_filled(rect.expand2(vec2(7.0, 2.0)), 8, p.card);
+                painter.galley(rect.min, text, p.text);
+            }
+        }
+    }
+
+    /// Name of the program as users know it, else the file name.
+    fn program_name<'a>(&'a self, e: &'a Entry) -> &'a str {
+        let path = &e.identity.exe_path;
+        self.icons.name(path).unwrap_or(exe_file_name(path))
     }
 }
 
@@ -491,15 +793,37 @@ impl View {
 impl View {
     fn page_windows(&mut self, ui: &mut Ui, p: &Palette) {
         title(ui, "Fenster");
-        ui.label(
-            RichText::new(format!(
+        ui.horizontal(|ui| {
+            let mut text = format!(
                 "{} gemerkt  ·  {} ignoriert",
                 self.snap.entries.len(),
                 self.snap.ignored_count()
-            ))
-            .color(p.weak),
-        );
+            );
+            if self.snap.layouts.len() > 1 {
+                text = format!("{}:  {text}", self.snap.layouts[self.snap.active]);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let r = ui
+                    .add_enabled(!self.snap.entries.is_empty(), Button::new("Aufräumen …"))
+                    .on_hover_text("Sucht Einträge, zu denen kein Fenster mehr offen ist");
+                if r.clicked() {
+                    self.clean_up = !self.clean_up;
+                    if self.clean_up {
+                        self.bridge.update(|s| s.unused = None);
+                        self.bridge.send(UiCommand::FindUnused);
+                    }
+                }
+                self.undo_button(ui, 0.0);
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(text).color(p.weak)).truncate());
+                });
+            });
+        });
         ui.add_space(4.0);
+        if self.clean_up {
+            self.clean_up_card(ui, p);
+            ui.add_space(4.0);
+        }
         ui.add(
             egui::TextEdit::singleline(&mut self.search)
                 .hint_text("Fenster suchen …")
@@ -509,9 +833,10 @@ impl View {
         ui.add_space(6.0);
 
         let entries = std::mem::take(&mut self.snap.entries);
-        let shown: Vec<&Entry> = entries
+        let shown: Vec<(usize, &Entry)> = entries
             .iter()
-            .filter(|e| matches_filter(e, &self.search))
+            .enumerate()
+            .filter(|(_, e)| matches_filter(e, self.program_name(e), &self.search))
             .collect();
         if shown.is_empty() {
             card(ui, p, p.card, |ui| {
@@ -522,7 +847,7 @@ impl View {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(
-                                    "Klicke in der Übersicht oder im Tray-Menü auf \
+                                    "Klicken Sie in der Übersicht oder im Tray-Menü auf \
                                      „Layout speichern“, um die aktuellen Fensterpositionen \
                                      als festen Stand zu sichern.",
                                 )
@@ -541,12 +866,11 @@ impl View {
                 ui.add_space(14.0);
             });
         } else {
-            let ctx = ui.ctx().clone();
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    for e in shown {
-                        self.entry_row(ui, &ctx, p, e);
+                    for (i, e) in shown {
+                        self.entry_row(ui, p, i, e);
                         ui.add_space(2.0);
                     }
                 });
@@ -554,121 +878,204 @@ impl View {
         self.snap.entries = entries;
     }
 
-    fn entry_row(&mut self, ui: &mut Ui, ctx: &egui::Context, p: &Palette, e: &Entry) {
+    /// Entries without an open window and the choice what to remove.
+    fn clean_up_card(&mut self, ui: &mut Ui, p: &Palette) {
+        let Some(unused) = self.snap.unused.clone() else {
+            return;
+        };
+        let (gone, closed) = (unused.gone, unused.closed);
+        let mut remove = None;
+        card_with(ui, p, p.card, Margin::symmetric(14, 11), |ui| {
+            if gone.is_empty() && closed.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label("Nichts aufzuräumen.");
+                    if ui.button("Schließen").clicked() {
+                        self.clean_up = false;
+                    }
+                });
+                return;
+            }
+            for (list, text) in [
+                (&gone, "ohne Fenster, obwohl die App läuft"),
+                (&closed, "von Apps, die gerade nicht laufen"),
+            ] {
+                if list.is_empty() {
+                    continue;
+                }
+                ui.label(semibold(
+                    format!("{} {text}", entries_text(list.len())),
+                    14.5,
+                ));
+                let mut lines: Vec<String> = list
+                    .iter()
+                    .take(CLEAN_UP_LINES)
+                    .map(|r| {
+                        let path = &r.identity.exe_path;
+                        let name = self.icons.name(path).unwrap_or(exe_file_name(path));
+                        format!("{name}:  {}", r.identity.title.trim())
+                    })
+                    .collect();
+                if list.len() > CLEAN_UP_LINES {
+                    lines.push(format!("und {} weitere", list.len() - CLEAN_UP_LINES));
+                }
+                for line in lines {
+                    ui.add(egui::Label::new(RichText::new(line).small().color(p.weak)).truncate());
+                }
+                ui.add_space(4.0);
+            }
+            ui.horizontal_wrapped(|ui| {
+                let danger = |ui: &mut Ui, text: String| {
+                    ui.add(
+                        Button::new(RichText::new(text).color(p.danger))
+                            .stroke(Stroke::new(1.0, p.danger)),
+                    )
+                    .clicked()
+                };
+                let all = gone.len() + closed.len();
+                if !gone.is_empty() && danger(ui, format!("{} entfernen", entries_text(gone.len())))
+                {
+                    remove = Some(gone.clone());
+                }
+                if !closed.is_empty() {
+                    let text = match gone.is_empty() {
+                        true => format!("{} entfernen", entries_text(all)),
+                        false => format!("Alle {all} entfernen"),
+                    };
+                    if danger(ui, text) {
+                        remove = Some(gone.iter().chain(&closed).cloned().collect());
+                    }
+                }
+                if ui.button("Abbrechen").clicked() {
+                    self.clean_up = false;
+                }
+            });
+        });
+        if let Some(entries) = remove {
+            self.clean_up = false;
+            self.confirm_delete = None;
+            self.bridge.send(UiCommand::CleanUp(entries));
+        }
+    }
+
+    fn entry_row(&mut self, ui: &mut Ui, p: &Palette, index: usize, e: &Entry) {
+        let id = EntryRef {
+            index,
+            identity: e.identity.clone(),
+        };
         let ignored = e.ignored;
-        let name = exe_file_name(&e.identity.exe_path);
+        let name = self.program_name(e).to_string();
+        let icon = self.icons.icon(&e.identity.exe_path).map(|t| t.id());
+        let glyph = |g: char| self.has_icon_font.then_some(g);
+        let (restore, delete) = (glyph(GLYPH_RESTORE), glyph(GLYPH_DELETE));
         let fill = if ignored {
             p.card.gamma_multiply(0.55)
         } else {
             p.card
         };
         let text_color = if ignored { p.weak } else { p.text };
-        card(ui, p, fill, |ui| {
+        card_with(ui, p, fill, Margin::symmetric(14, 9), |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.spacing_mut().interact_size.y = 26.0;
             ui.horizontal(|ui| {
-                let icon_resp = match self.icons.get(ctx, &e.identity.exe_path) {
+                match icon {
                     Some(tex) => {
-                        let tint = if ignored {
-                            Color32::WHITE.gamma_multiply(0.45)
-                        } else {
-                            Color32::WHITE
-                        };
-                        ui.add(egui::Image::new((tex.id(), vec2(36.0, 36.0))).tint(tint))
+                        let tint = Color32::WHITE.gamma_multiply(if ignored { 0.45 } else { 1.0 });
+                        ui.add(egui::Image::new((tex, vec2(32.0, 32.0))).tint(tint))
                     }
                     None => placeholder_icon(ui, p, ignored),
-                };
-                icon_resp.on_hover_text(&e.identity.exe_path);
-
-                let left = (ui.available_width() - 190.0).max(120.0);
-                ui.vertical(|ui| {
-                    ui.set_max_width(left);
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Label::new(semibold(name, 15.5).color(text_color)).truncate())
-                            .on_hover_text(&e.identity.exe_path);
-                        if ignored {
-                            pill(ui, p, "Ignoriert");
-                        }
-                    });
-                    let t = e.identity.title.trim();
-                    let t = if t.is_empty() { "(ohne Titel)" } else { t };
-                    ui.add(egui::Label::new(RichText::new(t).color(p.weak)).truncate());
-                });
+                }
+                .on_hover_text(&e.identity.exe_path);
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let mut on = ignored;
-                    if toggle(ui, p, &mut on).changed() {
-                        self.bridge
-                            .send(UiCommand::SetIgnored(e.identity.clone(), on));
+                    if self.confirm_delete.as_ref() == Some(&id) {
+                        if ui.button("Abbrechen").clicked() {
+                            self.confirm_delete = None;
+                        }
+                        let yes = Button::new(RichText::new("Löschen").color(p.danger))
+                            .stroke(Stroke::new(1.0, p.danger));
+                        if ui.add(yes).clicked() {
+                            self.confirm_delete = None;
+                            self.bridge.send(UiCommand::DeleteEntry(id.clone()));
+                        }
+                        ui.label(RichText::new("Entfernen?").color(p.danger));
+                    } else {
+                        if icon_button(ui, delete, "Löschen")
+                            .on_hover_text(
+                                "Löschen: entfernt den Eintrag. Ist das Fenster geöffnet, wird es \
+                                 beim nächsten Speichern erneut gemerkt – zum dauerhaften \
+                                 Ausschließen „Ignorieren“ verwenden.",
+                            )
+                            .clicked()
+                        {
+                            self.confirm_delete = Some(id.clone());
+                        }
+                        if icon_button(ui, restore, "Wiederherstellen")
+                            .on_hover_text(
+                                "Jetzt wiederherstellen: setzt nur dieses Fenster zurück (auch \
+                                 wenn es ignoriert wird). Das Programm wird nicht gestartet.",
+                            )
+                            .clicked()
+                        {
+                            self.bridge.send(UiCommand::RestoreEntry(id.clone()));
+                        }
                     }
-                    ui.label(RichText::new("Ignorieren").color(text_color));
+                    ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.add(
+                            egui::Label::new(semibold(&name, 15.0).color(text_color)).truncate(),
+                        )
+                        .on_hover_text(&e.identity.exe_path);
+                        let t = e.identity.title.trim();
+                        let t = if t.is_empty() { "(ohne Titel)" } else { t };
+                        ui.add(egui::Label::new(RichText::new(t).color(p.weak)).truncate());
+                    });
                 });
             });
 
-            ui.label(
-                RichText::new(format!(
-                    "{}  ·  {}  ·  {}",
-                    position_text(&e.placement),
-                    monitor_name(&e.placement),
-                    state_label(e.placement.state)
-                ))
-                .small()
-                .color(p.weak),
-            );
-
             ui.horizontal(|ui| {
-                let r = ui.button("Jetzt wiederherstellen");
-                if r.on_hover_text(
-                    "Setzt nur dieses Fenster zurück (auch wenn es ignoriert wird). \
-                     Das Programm wird nicht gestartet.",
-                )
-                .clicked()
-                {
-                    self.bridge
-                        .send(UiCommand::RestoreEntry(e.identity.clone()));
-                }
-                if self.confirm_delete.as_ref() == Some(&e.identity) {
-                    ui.label(RichText::new("Wirklich entfernen?").color(p.danger));
-                    if ui
-                        .add(
-                            Button::new(RichText::new("Löschen").color(p.danger))
-                                .stroke(Stroke::new(1.0, p.danger)),
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let mut on = ignored;
+                    if toggle(ui, p, &mut on)
+                        .on_hover_text(
+                            "Dieses Fenster beim Speichern und Wiederherstellen auslassen.",
                         )
-                        .clicked()
+                        .changed()
                     {
-                        self.confirm_delete = None;
-                        self.bridge.send(UiCommand::DeleteEntry(e.identity.clone()));
+                        self.bridge.send(UiCommand::SetIgnored(id.clone(), on));
                     }
-                    if ui.button("Abbrechen").clicked() {
-                        self.confirm_delete = None;
-                    }
-                } else if ui
-                    .button("Löschen")
-                    .on_hover_text(
-                        "Entfernt den Eintrag. Ist das Fenster geöffnet, wird es beim nächsten \
-                         Speichern erneut gemerkt – zum dauerhaften Ausschließen „Ignorieren“ \
-                         verwenden.",
-                    )
-                    .clicked()
-                {
-                    self.confirm_delete = Some(e.identity.clone());
-                }
-                if is_launchable_exe(&e.identity.exe_path) {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new("Ignorieren").small().color(text_color));
+                    if is_launchable_exe(&e.identity.exe_path) {
+                        ui.add_space(6.0);
                         ui.add_enabled_ui(!ignored, |ui| {
                             let mut launch = e.launch;
                             if toggle(ui, p, &mut launch)
                                 .on_hover_text(
                                     "Startet diese App beim Start von WindowKeeper automatisch, \
-                                     wenn „Gespeicherte Apps beim Start öffnen“ aktiv ist.",
+                                     wenn „Gespeicherte Apps beim Start öffnen“ aktiv ist. Gilt \
+                                     für alle Fenster der App.",
                                 )
                                 .changed()
                             {
-                                self.bridge
-                                    .send(UiCommand::SetLaunch(e.identity.clone(), launch));
+                                self.bridge.send(UiCommand::SetLaunch(id.clone(), launch));
                             }
-                            ui.label(RichText::new("Mitstarten").color(text_color));
                         });
+                        ui.label(RichText::new("Mitstarten").small().color(text_color));
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let mut place = vec![short_monitor_name(&e.placement.monitor.gdi_name)];
+                        place.push(match e.placement.state {
+                            ShowState::Normal => position_text(&e.placement),
+                            state => state_label(state).to_string(),
+                        });
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(place.join("  ·  ")).small().color(p.weak),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(monitor_name(&e.placement));
                     });
-                }
+                });
             });
         });
     }
@@ -685,7 +1092,7 @@ fn pill(ui: &mut Ui, p: &Palette, text: &str) {
 }
 
 fn placeholder_icon(ui: &mut Ui, p: &Palette, muted: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
     let a = if muted { 0.5 } else { 1.0 };
     let painter = ui.painter();
     let body = rect.shrink2(vec2(4.0, 6.0));
@@ -770,12 +1177,25 @@ impl View {
                     setting_row(
                         ui,
                         p,
-                        "Beobachtung später Fenster",
-                        "Nur aktiv, wenn dauerhafte Beobachtung aus ist: so lange nach dem Start \
-                         werden spät erscheinende Fenster platziert (0 = aus).",
+                        "Auf Monitorwechsel reagieren",
+                        "Ordnet die Fenster beim An- und Abdocken neu an und wählt dafür das \
+                         Layout, das mit diesen Monitoren gespeichert wurde.",
                         |ui| {
-                            ui.add_enabled(
-                                !self.edit.watch_always,
+                            toggle(ui, p, &mut self.edit.follow_monitors);
+                        },
+                    );
+                    if self.edit.watch_always {
+                        return;
+                    }
+                    separator(ui);
+                    setting_row(
+                        ui,
+                        p,
+                        "Beobachtung nach dem Start",
+                        "So lange nach dem Start werden spät erscheinende Fenster noch an ihren \
+                         Platz gesetzt (0 = aus).",
+                        |ui| {
+                            ui.add(
                                 egui::DragValue::new(&mut self.edit.restore_watch_minutes)
                                     .range(0..=WATCH_MINUTES_MAX)
                                     .speed(1)

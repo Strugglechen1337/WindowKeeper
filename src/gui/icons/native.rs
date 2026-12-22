@@ -8,12 +8,14 @@ use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use windows::core::PCWSTR;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
 };
-use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
+use windows::Win32::Storage::FileSystem::{
+    GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, FILE_FLAGS_AND_ATTRIBUTES,
+};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
@@ -24,30 +26,39 @@ struct Rgba {
     px: Vec<u8>,
 }
 
-enum Slot {
-    Pending,
-    Ready(TextureHandle),
-    Missing,
+/// What is shown for a program.
+#[derive(Default)]
+struct App {
+    icon: Option<TextureHandle>,
+    /// Program name from the file's version info, e.g. "Microsoft Edge".
+    name: Option<String>,
+}
+
+struct Found {
+    path: String,
+    icon: Option<Rgba>,
+    name: Option<String>,
 }
 
 /// Per-window icon cache (lives as long as the GUI window).
 pub struct Icons {
     tx: Sender<String>,
-    rx: Receiver<(String, Option<Rgba>)>,
-    slots: HashMap<String, Slot>,
+    rx: Receiver<Found>,
+    apps: HashMap<String, App>,
 }
 
 impl Icons {
     pub fn new(ctx: &egui::Context) -> Icons {
         let (req_tx, req_rx) = channel::<String>();
-        let (res_tx, res_rx) = channel::<(String, Option<Rgba>)>();
+        let (res_tx, res_rx) = channel::<Found>();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             // Shell icon extraction expects an initialized COM apartment.
             let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
             while let Ok(path) = req_rx.recv() {
                 let icon = std::panic::catch_unwind(|| extract(&path)).ok().flatten();
-                if res_tx.send((path, icon)).is_err() {
+                let name = program_name(&path);
+                if res_tx.send(Found { path, icon, name }).is_err() {
                     break;
                 }
                 ctx.request_repaint();
@@ -59,32 +70,76 @@ impl Icons {
         Icons {
             tx: req_tx,
             rx: res_rx,
-            slots: HashMap::new(),
+            apps: HashMap::new(),
         }
     }
 
-    /// Texture of the EXE's icon, if it is available (yet). Requests the
-    /// extraction on first use.
-    pub fn get(&mut self, ctx: &egui::Context, exe_path: &str) -> Option<&TextureHandle> {
-        while let Ok((path, icon)) = self.rx.try_recv() {
-            let slot = match icon {
-                Some(i) => Slot::Ready(ctx.load_texture(
-                    format!("exe-icon:{path}"),
+    /// Take over finished results and request what is missing (once per frame).
+    pub fn load<'a>(&mut self, ctx: &egui::Context, exe_paths: impl Iterator<Item = &'a str>) {
+        while let Ok(f) = self.rx.try_recv() {
+            let icon = f.icon.map(|i| {
+                ctx.load_texture(
+                    format!("exe-icon:{}", f.path),
                     ColorImage::from_rgba_unmultiplied([i.w, i.h], &i.px),
                     TextureOptions::LINEAR,
-                )),
-                None => Slot::Missing,
-            };
-            self.slots.insert(path, slot);
+                )
+            });
+            self.apps.insert(f.path, App { icon, name: f.name });
         }
-        if !self.slots.contains_key(exe_path) {
-            self.slots.insert(exe_path.to_string(), Slot::Pending);
-            let _ = self.tx.send(exe_path.to_string());
+        for path in exe_paths {
+            if !self.apps.contains_key(path) {
+                self.apps.insert(path.to_string(), App::default());
+                let _ = self.tx.send(path.to_string());
+            }
         }
-        match self.slots.get(exe_path) {
-            Some(Slot::Ready(t)) => Some(t),
-            _ => None,
+    }
+
+    /// Texture of the EXE's icon, if it is available (yet).
+    pub fn icon(&self, exe_path: &str) -> Option<&TextureHandle> {
+        self.apps.get(exe_path)?.icon.as_ref()
+    }
+
+    /// Program name, if the file has one.
+    pub fn name(&self, exe_path: &str) -> Option<&str> {
+        self.apps.get(exe_path)?.name.as_deref()
+    }
+}
+
+/// `FileDescription` from the version info (first language of the file).
+fn program_name(path: &str) -> Option<String> {
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let file = wide(path);
+    let file = PCWSTR(file.as_ptr());
+    unsafe {
+        let size = GetFileVersionInfoSizeW(file, None);
+        if size == 0 {
+            return None;
         }
+        let mut data = vec![0u8; size as usize];
+        let block = data.as_mut_ptr() as *mut c_void;
+        GetFileVersionInfoW(file, 0, size, block).ok()?;
+        let query = |key: PCWSTR| {
+            let (mut ptr, mut len) = (std::ptr::null_mut::<c_void>(), 0u32);
+            let ok = VerQueryValueW(block, key, &mut ptr, &mut len).as_bool();
+            (ok && !ptr.is_null() && len > 0).then_some((ptr as *const u16, len as usize))
+        };
+        // Length in bytes: pairs of language and code page.
+        let (lang, bytes) = query(w!("\\VarFileInfo\\Translation"))?;
+        if bytes < 4 {
+            return None;
+        }
+        let (l, c) = (lang.read_unaligned(), lang.add(1).read_unaligned());
+        let key = wide(&format!(
+            "\\StringFileInfo\\{l:04x}{c:04x}\\FileDescription"
+        ));
+        // Length in characters including the terminating zero.
+        let (text, chars) = query(PCWSTR(key.as_ptr()))?;
+        let text: Vec<u16> = (0..chars)
+            .map(|i| text.add(i).read_unaligned())
+            .take_while(|&c| c != 0)
+            .collect();
+        let name = String::from_utf16_lossy(&text).trim().to_string();
+        (!name.is_empty()).then_some(name)
     }
 }
 

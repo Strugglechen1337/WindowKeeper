@@ -234,14 +234,21 @@ pub fn resolve_launch_path(path: &Path) -> Option<PathBuf> {
 /// - For MSIX / `WindowsApps` paths (like New Outlook `olk.exe` or New Teams):
 ///   1. Prefer the App Execution Alias in `%LOCALAPPDATA%\Microsoft\WindowsApps\`,
 ///   2. Otherwise read `AppxManifest.xml` and launch via `shell:AppsFolder\<AUMID>`.
+///      `find_package` returns the current install folder of a package family; it
+///      is asked if the saved folder is gone because the app was updated.
 /// - For regular desktop apps: use the executable directly (with Squirrel `app-*` fallback).
-pub fn resolve_launch_target(raw: &str, local_app_data: Option<&Path>) -> Option<LaunchTarget> {
+pub fn resolve_launch_target(
+    raw: &str,
+    local_app_data: Option<&Path>,
+    find_package: impl Fn(&str) -> Option<PathBuf>,
+) -> Option<LaunchTarget> {
     if let Some(info) = msix_info(raw) {
         if let Some(lad) = local_app_data {
             let wa = lad.join("Microsoft").join("WindowsApps");
+            // The package's own folder first: another app may use the same name.
             let candidates = [
-                wa.join(&info.exe_name),
                 wa.join(&info.package_family_name).join(&info.exe_name),
+                wa.join(&info.exe_name),
             ];
             for alias in candidates {
                 // `symlink_metadata` succeeds on Windows AppExecLink reparse points
@@ -251,16 +258,14 @@ pub fn resolve_launch_target(raw: &str, local_app_data: Option<&Path>) -> Option
                 }
             }
         }
-        let manifest_path = info.package_root.join("AppxManifest.xml");
-        if let Ok(xml) = std::fs::read_to_string(&manifest_path) {
-            if let Some(app_id) = parse_manifest_app_id(&xml, &info.exe_name) {
-                return Some(LaunchTarget::AppsFolder(format!(
-                    "{}!{app_id}",
-                    info.package_family_name
-                )));
-            }
-        }
-        return None;
+        let manifest = |root: PathBuf| std::fs::read_to_string(root.join("AppxManifest.xml")).ok();
+        let xml = manifest(info.package_root)
+            .or_else(|| find_package(&info.package_family_name).and_then(manifest))?;
+        let app_id = parse_manifest_app_id(&xml, &info.exe_name)?;
+        return Some(LaunchTarget::AppsFolder(format!(
+            "{}!{app_id}",
+            info.package_family_name
+        )));
     }
     resolve_launch_path(Path::new(raw)).map(LaunchTarget::Exe)
 }
@@ -304,7 +309,12 @@ pub fn launch_staggered(paths: Vec<String>) {
                         waiting.push((raw, since));
                     }
                     LaunchDecision::Launch => {
-                        match resolve_launch_target(&raw, local_app_data.as_deref()) {
+                        let target = resolve_launch_target(
+                            &raw,
+                            local_app_data.as_deref(),
+                            winapi::package_root,
+                        );
+                        match target {
                             Some(target) => match spawn_target(&target) {
                                 Ok(_) => log_info!("App gestartet: {name}"),
                                 Err(e) => {
@@ -393,7 +403,6 @@ mod tests {
     #[test]
     fn plan_deduplicates_and_respects_flags_and_running() {
         let layout = Layout {
-            version: 1,
             windows: vec![
                 entry(r"C:\Apps\firefox.exe", "Tab 1", false, true),
                 entry(r"C:\Apps\firefox.exe", "Tab 2", false, true),
@@ -408,6 +417,7 @@ mod tests {
                 ),
                 entry(r"C:\Apps\code.exe", "VS Code", false, true),
             ],
+            ..Layout::default()
         };
         let running = vec![r"C:\Users\me\AppData\Local\Discord\app-1.0.9199\Discord.exe".into()];
         assert_eq!(
@@ -509,20 +519,38 @@ mod tests {
         .unwrap();
 
         let raw = pkg.join("olk.exe").to_string_lossy().to_string();
+        let none = |_: &str| None;
+        let by_aumid = Some(LaunchTarget::AppsFolder(
+            "Microsoft.OutlookForWindows_8wekyb3d8bbwe!Microsoft.OutlookforWindows".into(),
+        ));
         // Without alias -> falls back to AppsFolder AUMID from AppxManifest.xml.
+        assert_eq!(resolve_launch_target(&raw, Some(&lad), none), by_aumid);
+
+        // The app was updated since saving: ask for the current folder.
+        let old = raw.replace("1.2026.1.0", "1.2025.9.0");
+        assert_eq!(resolve_launch_target(&old, Some(&lad), none), None);
         assert_eq!(
-            resolve_launch_target(&raw, Some(&lad)),
-            Some(LaunchTarget::AppsFolder(
-                "Microsoft.OutlookForWindows_8wekyb3d8bbwe!Microsoft.OutlookforWindows".into()
-            ))
+            resolve_launch_target(&old, Some(&lad), |family| {
+                (family == "Microsoft.OutlookForWindows_8wekyb3d8bbwe").then(|| pkg.clone())
+            }),
+            by_aumid
         );
 
         // With alias -> prefers the App Execution Alias.
         let alias = wa.join("olk.exe");
         std::fs::write(&alias, b"").unwrap();
         assert_eq!(
-            resolve_launch_target(&raw, Some(&lad)),
+            resolve_launch_target(&raw, Some(&lad), none),
             Some(LaunchTarget::Exe(alias))
+        );
+
+        // The alias in the package's own folder is unambiguous and wins.
+        let own_dir = wa.join("Microsoft.OutlookForWindows_8wekyb3d8bbwe");
+        std::fs::create_dir_all(&own_dir).unwrap();
+        std::fs::write(own_dir.join("olk.exe"), b"").unwrap();
+        assert_eq!(
+            resolve_launch_target(&raw, Some(&lad), none),
+            Some(LaunchTarget::Exe(own_dir.join("olk.exe")))
         );
 
         std::fs::remove_dir_all(&base).ok();

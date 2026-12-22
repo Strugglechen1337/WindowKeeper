@@ -35,6 +35,8 @@ pub struct Palette {
     pub danger: Color32,
     pub ok: Color32,
     pub warn: Color32,
+    /// Windows in the layout preview.
+    pub window: Color32,
 }
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
@@ -59,6 +61,7 @@ pub fn palette(dark: bool) -> Palette {
             danger: rgb(0xFF, 0x99, 0xA4),
             ok: rgb(0x6C, 0xCB, 0x5F),
             warn: rgb(0xFC, 0xE1, 0x00),
+            window: rgb(0x2B, 0x45, 0x52),
         }
     } else {
         Palette {
@@ -77,6 +80,7 @@ pub fn palette(dark: bool) -> Palette {
             danger: rgb(0xC4, 0x2B, 0x1C),
             ok: rgb(0x0F, 0x7B, 0x0F),
             warn: rgb(0x9D, 0x5D, 0x00),
+            window: rgb(0xD5, 0xE6, 0xF5),
         }
     }
 }

@@ -1,13 +1,14 @@
 //! Tray application: hidden message window, WinEvent hooks, timers, menu.
 
 use crate::config::Config;
-use crate::geometry::{Placement, ShowState};
-use crate::layout::{Entry, Layout};
+use crate::geometry::{MonitorDesc, Placement, ShowState};
+use crate::layout::{Assigned, Change, Entry, EntryRef, Fit};
+use crate::layouts::Layouts;
 use crate::matching::{Claim, Identity};
 use crate::state::RunState;
 use crate::tray_event::{decode, TrayAction};
-use crate::ui_model::{exe_file_name, Bridge, UiCommand, UpdateStatus};
-use crate::winapi::{self, hwnd_from};
+use crate::ui_model::{entries_text, exe_file_name, Bridge, UiCommand, UpdateStatus};
+use crate::winapi::{self, hwnd_from, Applied};
 use crate::{autostart, gui, icon, launcher, logger, updater, APP_NAME, APP_VERSION};
 use crate::{log_error, log_info, log_warn};
 use std::cell::RefCell;
@@ -35,6 +36,8 @@ const WM_APP_WINEVENT: u32 = WM_APP + 2;
 const WM_APP_QUIT: u32 = WM_APP + 3;
 const WM_APP_UI: u32 = WM_APP + 4;
 const WM_APP_COMMAND: u32 = WM_APP + 5;
+const WM_APP_UPDATE_RESULT: u32 = WM_APP + 6;
+const WM_APP_DISPLAY: u32 = WM_APP + 7;
 
 const TIMER_APPLY: usize = 2;
 const TIMER_UPDATE: usize = 4;
@@ -42,6 +45,7 @@ const TIMER_WATCH_END: usize = 5;
 const TIMER_TRAY: usize = 6;
 const TIMER_VERIFY: usize = 7;
 const TIMER_SCAN: usize = 8;
+const TIMER_DISPLAY: usize = 9;
 
 /// Re-check delays (ms) after a restore: apps like Teams, Outlook or Edge
 /// often move their window again after it appeared.
@@ -49,6 +53,25 @@ const VERIFY_DELAYS_MS: [u64; 7] = [1500, 3000, 6000, 12000, 20000, 35000, 60000
 /// Only the first checks move a window back. The later ones merely notice that
 /// a slowly loading window belongs to a different saved entry.
 const REAPPLY_CHECKS: usize = 5;
+/// Pauses (seconds) between the attempts to find an entry for a new window: its
+/// title is often only final once the app has loaded.
+const MATCH_RETRY_SECS: [u64; 7] = [1, 1, 2, 4, 8, 15, 30];
+/// How often a window that is not usable yet (hidden, untitled) is looked at
+/// again. After that the periodic scan finds it once it is.
+const APPEAR_RETRIES: usize = 3;
+/// How often (once a second) to wait for an app that does not react.
+const BUSY_RETRIES: usize = 60;
+/// Interval of the fallback scan and how much Windows may delay it to save power.
+const SCAN_MS: u32 = 3_000;
+const SCAN_TOLERANCE_MS: u32 = 1_000;
+/// Docking comes as a burst of display changes, and Windows moves windows around
+/// itself for a moment: wait until it has been quiet for this long.
+const DISPLAY_SETTLE_MS: u32 = 2_500;
+/// A failed automatic update check (e.g. no Wi-Fi yet after login) is repeated.
+const UPDATE_RETRY_MS: u32 = 10 * 60_000;
+const UPDATE_RETRIES: u32 = 6;
+/// A restart for an update this soon after login still counts as login.
+const LOGIN_PHASE: Duration = Duration::from_secs(5 * 60);
 
 const ID_OPEN: usize = 1000;
 const ID_SAVE: usize = 1001;
@@ -56,11 +79,14 @@ const ID_RESTORE: usize = 1002;
 const ID_AUTOSTART: usize = 1004;
 const ID_UPDATE: usize = 1005;
 const ID_QUIT: usize = 1006;
+/// First of the menu entries that switch to a layout.
+const ID_LAYOUTS: usize = 2000;
 
 const EVENT_SYSTEM_MOVESIZEEND: u32 = 0x000B;
 const EVENT_OBJECT_DESTROY: u32 = 0x8001;
 const EVENT_OBJECT_SHOW: u32 = 0x8002;
 const EVENT_OBJECT_HIDE: u32 = 0x8003;
+const EVENT_OBJECT_UNCLOAKED: u32 = 0x8018;
 
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static UPDATE_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -96,9 +122,30 @@ enum UpdateSource {
 struct Verify {
     due: Instant,
     done: usize,
+    /// Consecutive checks the app did not react.
+    busy: usize,
     placement: Placement,
     /// The window was seen at its target at least once.
     confirmed: bool,
+    /// It left its target after that and was moved back.
+    moved_back: bool,
+}
+
+/// A new window waiting for its entry (or for its app to react).
+struct Pending {
+    due: Instant,
+    tries: usize,
+    busy: usize,
+}
+
+impl Pending {
+    fn at(due: Instant) -> Pending {
+        Pending {
+            due,
+            tries: 0,
+            busy: 0,
+        }
+    }
 }
 
 struct App {
@@ -106,21 +153,23 @@ struct App {
     exe: PathBuf,
     cfg: Config,
     cfg_path: PathBuf,
-    layout: Layout,
+    layouts: Layouts,
     layout_path: PathBuf,
     state: RunState,
     state_path: PathBuf,
     last_saved: String,
     watch_until: Option<Instant>,
     handled: HashSet<isize>,
-    pending: HashMap<isize, (Instant, u32)>,
-    /// Saved entry each handled window was assigned to.
-    claims: HashMap<isize, Identity>,
+    pending: HashMap<isize, Pending>,
     /// Restored windows to re-check.
     verify: HashMap<isize, Verify>,
     hicon: HICON,
     hooks: Vec<HWINEVENTHOOK>,
     taskbar_created: u32,
+    update_retries: u32,
+    /// Worst fit of the active layout to the monitors since it was applied. If
+    /// it fits better again, the windows have to be put back.
+    fit: Fit,
 }
 
 thread_local! {
@@ -205,14 +254,14 @@ pub fn run() {
     let layout_path = data_dir.join("layout.json");
     let state_path = data_dir.join("state.json");
     let state = RunState::load(&state_path);
-    let layout = match Layout::load(&layout_path) {
+    let layouts = match Layouts::load(&layout_path) {
         Ok(l) => l,
         Err(e) => {
             if layout_path.exists() {
                 log_warn!("layout.json unlesbar ({e}), wird gesichert");
                 let _ = std::fs::rename(&layout_path, layout_path.with_extension("json.bad"));
             }
-            Layout::default()
+            Layouts::default()
         }
     };
     if autostart::refresh_path(&exe) {
@@ -261,7 +310,7 @@ pub fn run() {
             exe,
             cfg,
             cfg_path,
-            layout,
+            layouts,
             layout_path,
             state,
             state_path,
@@ -269,31 +318,48 @@ pub fn run() {
             watch_until: None,
             handled: HashSet::new(),
             pending: HashMap::new(),
-            claims: HashMap::new(),
             verify: HashMap::new(),
             hicon,
             hooks: Vec::new(),
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+            update_retries: 0,
+            fit: Fit::No,
         };
         APP.with(|a| *a.borrow_mut() = Some(app));
 
         with_app(|app| {
-            app.last_saved = app.layout.to_json();
+            app.last_saved = app.layouts.to_json();
             tray_add(app);
             install_hooks(app);
             SetTimer(app.hwnd, TIMER_TRAY, 30_000, None);
             // Startup: restore, start watching for late/new windows, and
             // optionally launch saved apps that are not running yet.
-            let n = restore(app, false);
-            log_info!("Start-Wiederherstellung: {n} Fenster");
+            // After an update in the middle of the day everything stays as it is.
+            let starting = !restarted || winapi::shell_age().is_none_or(|a| a < LOGIN_PHASE);
+            if starting {
+                if let Some(best) = better_layout(app, &winapi::monitors()) {
+                    app.layouts.switch(best);
+                    write_layout(app);
+                    log_info!(
+                        "Layout „{}“ passt zu den Monitoren",
+                        app.layouts.active.label()
+                    );
+                }
+                let n = restore(app);
+                log_info!("Start-Wiederherstellung: {n} Fenster");
+            } else {
+                adopt(app);
+                app.fit = app.layouts.active.fit(&winapi::monitors());
+                log_info!("Neustart nach Update: Fenster bleiben an ihrem Platz");
+            }
             refresh_watch_timers(app);
-            if app.cfg.launch_on_start && !restarted && !app.layout.is_empty() {
+            if app.cfg.launch_on_start && starting && !app.layouts.active.is_empty() {
                 let mons = winapi::monitors();
                 let running: Vec<String> = winapi::enumerate(&mons)
                     .into_iter()
                     .map(|l| l.entry.identity.exe_path)
                     .collect();
-                let to_launch = launcher::plan_launches(&app.layout, &running);
+                let to_launch = launcher::plan_launches(&app.layouts.active, &running);
                 if !to_launch.is_empty() {
                     log_info!(
                         "Starte {} gespeicherte App(s) zeitversetzt",
@@ -436,6 +502,8 @@ fn show_menu(hwnd: HWND, anchor: Option<POINT>) {
 fn show_menu_inner(hwnd: HWND, anchor: Option<POINT>) {
     // Never fail silently: if the state is busy, still show the menu.
     let auto_start = autostart::is_enabled();
+    let (layouts, active) =
+        with_app(|app| (app.layouts.names(), app.layouts.position)).unwrap_or_default();
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
             log_error!("Tray-Menü: CreatePopupMenu fehlgeschlagen");
@@ -454,6 +522,17 @@ fn show_menu_inner(hwnd: HWND, anchor: Option<POINT>) {
             MENU_ITEM_FLAGS(0),
             "Layout jetzt wiederherstellen",
         );
+        if layouts.len() > 1 {
+            if let Ok(sub) = CreatePopupMenu() {
+                for (i, name) in layouts.iter().enumerate() {
+                    let t = wide(&name.replace('&', "&&"));
+                    let flags = MF_STRING | check(i == active);
+                    let _ = AppendMenuW(sub, flags, ID_LAYOUTS + i, PCWSTR(t.as_ptr()));
+                }
+                // The submenu is destroyed together with the menu.
+                let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("Layout wechseln"));
+            }
+        }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         add(
             ID_AUTOSTART,
@@ -519,11 +598,11 @@ fn on_command(hwnd: HWND, id: usize, tries: usize) {
         }
         ID_RESTORE => {
             with_app(|app| {
-                if app.layout.is_empty() {
+                if app.layouts.active.is_empty() {
                     balloon(app, "Es ist noch kein Layout gespeichert.");
                     return;
                 }
-                let n = restore(app, true);
+                let n = restore_manually(app);
                 balloon(app, &format!("{n} Fenster wiederhergestellt."));
             });
         }
@@ -548,9 +627,20 @@ fn on_command(hwnd: HWND, id: usize, tries: usize) {
         ID_QUIT => unsafe {
             let _ = DestroyWindow(hwnd);
         },
+        id if id >= ID_LAYOUTS => {
+            with_app(|app| {
+                let n = switch_layout(app, id - ID_LAYOUTS);
+                balloon(app, &switched_text(app, n));
+            });
+        }
         _ => {}
     }
     with_app(|app| publish(app, false));
+}
+
+fn switched_text(app: &App, windows: usize) -> String {
+    let name = app.layouts.active.label();
+    format!("Layout „{name}“ ist aktiv, {windows} Fenster angeordnet.")
 }
 
 fn set_autostart(app: &App, want: bool) -> bool {
@@ -583,14 +673,24 @@ fn publish(app: &App, force: bool) {
     }
     let watching = is_watching(app, Instant::now());
     let autostart = autostart::is_enabled();
+    let monitors = winapi::monitors();
+    let active = &app.layouts.active;
     b.update(|s| {
         s.settings = app.cfg.settings();
         s.autostart = autostart;
-        s.last_save_at = app.state.last_save_at;
+        s.last_save_at = match active.saved_at {
+            0 => app.state.last_save_at,
+            t => t,
+        };
         s.last_restore_at = app.state.last_restore_at;
         s.last_update_check = app.cfg.last_update_check;
         s.watching = watching;
-        s.entries = app.layout.windows.clone();
+        s.layouts = app.layouts.names();
+        s.active = app.layouts.position;
+        s.entries = active.windows.clone();
+        s.other_monitors = !active.is_empty() && active.fit(&monitors) == Fit::No;
+        s.undo = active.undo.as_ref().map(|u| (u.change, u.redo));
+        s.monitors = monitors;
     });
 }
 
@@ -609,7 +709,7 @@ fn handle_ui_command(cmd: UiCommand) {
         }
         UiCommand::RestoreAll => {
             with_app(|app| {
-                let n = restore(app, true);
+                let n = restore_manually(app);
                 b.notify(format!("{n} Fenster wiederhergestellt."));
             });
         }
@@ -618,25 +718,104 @@ fn handle_ui_command(cmd: UiCommand) {
         }
         UiCommand::SetIgnored(id, ignored) => {
             with_app(|app| {
-                if let Some(i) = app.layout.position_of(&id) {
-                    app.layout.windows[i].ignored = ignored;
+                if let Some(i) = app.layouts.active.find(&id) {
+                    app.layouts.active.windows[i].ignored = ignored;
                     write_layout(app);
                 }
             });
         }
         UiCommand::SetLaunch(id, launch) => {
             with_app(|app| {
-                if let Some(i) = app.layout.position_of(&id) {
-                    app.layout.windows[i].launch = launch;
+                if let Some(i) = app.layouts.active.find(&id) {
+                    app.layouts.active.set_launch(i, launch);
                     write_layout(app);
                 }
             });
         }
         UiCommand::DeleteEntry(id) => {
             with_app(|app| {
-                if let Some(i) = app.layout.position_of(&id) {
-                    app.layout.windows.remove(i);
+                if let Some(i) = app.layouts.active.find(&id) {
+                    app.layouts.active.remove(&[i], Change::Delete);
                     write_layout(app);
+                }
+            });
+        }
+        UiCommand::FindUnused => {
+            with_app(|app| {
+                let live = winapi::enumerate(&winapi::monitors());
+                let ids: Vec<isize> = live.iter().map(|l| l.hwnd).collect();
+                let known: Vec<Identity> = live.into_iter().map(|l| l.entry.identity).collect();
+                let unclear = winapi::unreadable_exes();
+                let layout = &app.layouts.active;
+                let unused = layout.unused(&ids, &known, winapi::exists, &unclear);
+                b.update(|s| s.unused = Some(unused));
+            });
+        }
+        UiCommand::CleanUp(entries) => {
+            with_app(|app| {
+                let layout = &mut app.layouts.active;
+                let gone: Vec<usize> = entries.iter().filter_map(|r| layout.find(r)).collect();
+                let before = layout.windows.len();
+                layout.remove(&gone, Change::CleanUp);
+                let n = before - layout.windows.len();
+                write_layout(app);
+                log_info!("Aufgeräumt: {n} Einträge entfernt");
+                b.notify(format!("{} entfernt.", entries_text(n)));
+            });
+        }
+        UiCommand::Undo => {
+            with_app(|app| {
+                if app.layouts.active.undo() {
+                    // Do not move windows to places that are no longer saved.
+                    app.verify.clear();
+                    app.fit = app.layouts.active.fit(&winapi::monitors());
+                    write_layout(app);
+                    log_info!("Letzte Änderung rückgängig gemacht oder wiederholt");
+                    b.notify("Der vorherige Stand ist zurück. Die Fenster bleiben, wo sie sind.");
+                }
+            });
+        }
+        UiCommand::SwitchLayout(name) => {
+            with_app(|app| {
+                if let Some(i) = app.layouts.index_of(&name) {
+                    let n = switch_layout(app, i);
+                    b.notify(switched_text(app, n));
+                }
+            });
+        }
+        UiCommand::AddLayout(name) => {
+            with_app(|app| {
+                if app.layouts.add(&name) {
+                    let n = snapshot(app);
+                    // Before that it was only a copy, nothing to go back to.
+                    app.layouts.active.undo = None;
+                    write_layout(app);
+                    log_info!("Neues Layout „{}“", app.layouts.active.label());
+                    b.notify(format!("Neues Layout gespeichert ({n} Fenster)."));
+                } else {
+                    b.notify("Das Layout konnte nicht angelegt werden.");
+                }
+            });
+        }
+        UiCommand::RenameLayout(name) => {
+            with_app(|app| {
+                if app.layouts.rename(&name) {
+                    write_layout(app);
+                } else {
+                    b.notify("Dieser Name ist nicht möglich.");
+                }
+            });
+        }
+        UiCommand::DeleteLayout => {
+            with_app(|app| {
+                let name = app.layouts.active.label().to_string();
+                if app.layouts.delete_active() {
+                    app.verify.clear();
+                    app.fit = app.layouts.active.fit(&winapi::monitors());
+                    write_layout(app);
+                    refresh_watch_timers(app);
+                    log_info!("Layout „{name}“ gelöscht");
+                    b.notify(format!("Layout „{name}“ gelöscht."));
                 }
             });
         }
@@ -661,28 +840,32 @@ fn handle_ui_command(cmd: UiCommand) {
 }
 
 /// Restore a single saved entry (also if it is ignored). Never starts programs.
-fn restore_entry(app: &mut App, id: &Identity) {
+fn restore_entry(app: &mut App, id: &EntryRef) {
     let b = bridge();
-    let Some(idx) = app.layout.position_of(id) else {
+    let Some(idx) = app.layouts.active.find(id) else {
         b.notify("Der Eintrag existiert nicht mehr.");
         return;
     };
-    let name = exe_file_name(&id.exe_path).to_string();
+    let name = exe_file_name(&id.identity.exe_path).to_string();
     let mons = winapi::monitors();
     let live = winapi::enumerate(&mons);
-    let live_ids: Vec<_> = live.iter().map(|l| l.entry.identity.clone()).collect();
-    let Some(li) = app.layout.live_index_for(idx, &live_ids) else {
+    let assigned = live.iter().position(|l| {
+        app.layouts
+            .active
+            .claims
+            .get(&l.hwnd)
+            .is_some_and(|a| a.entry == idx)
+    });
+    let Some(li) = assigned.or_else(|| {
+        let ids: Vec<_> = live.iter().map(|l| l.entry.identity.clone()).collect();
+        app.layouts.active.live_index_for(idx, &ids)
+    }) else {
         b.notify(format!(
             "„{name}“ ist nicht geöffnet – es wurde nichts gestartet."
         ));
         return;
     };
-    let hwnd = live[li].hwnd;
-    let placement = app.layout.windows[idx].placement.clone();
-    if winapi::apply(hwnd, &placement, &mons) {
-        schedule_verify(app, hwnd, placement);
-        app.handled.insert(hwnd);
-        app.claims.insert(hwnd, id.clone());
+    if place(app, live[li].hwnd, idx, &mons) {
         mark_restored(app);
         b.notify(format!("Fenster von „{name}“ wiederhergestellt."));
     } else {
@@ -732,6 +915,11 @@ unsafe extern "system" fn win_event_proc(
     if GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CHILD.0 != 0 {
         return;
     }
+    // Tooltips, menus and popups appear all the time and are never restored.
+    if matches!(event, EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED) && !winapi::is_main_window(hwnd)
+    {
+        return;
+    }
     let main = MAIN_HWND.load(Ordering::SeqCst);
     if main != 0 {
         let _ = PostMessageW(
@@ -749,6 +937,7 @@ fn install_hooks(app: &mut App) {
         EVENT_OBJECT_DESTROY,
         EVENT_OBJECT_SHOW,
         EVENT_OBJECT_HIDE,
+        EVENT_OBJECT_UNCLOAKED,
     ] {
         let h = unsafe {
             SetWinEventHook(
@@ -772,13 +961,9 @@ fn install_hooks(app: &mut App) {
 fn on_win_event(app: &mut App, event: u32, id: isize) {
     let now = Instant::now();
     match event {
-        EVENT_OBJECT_SHOW => {
+        EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED => {
             if is_watching(app, now) && !app.handled.contains(&id) {
-                app.pending
-                    .insert(id, (now + Duration::from_millis(600), 0));
-                unsafe {
-                    SetTimer(app.hwnd, TIMER_APPLY, 400, None);
-                }
+                queue(app, id, Pending::at(now + Duration::from_millis(600)));
             }
         }
         EVENT_SYSTEM_MOVESIZEEND => {
@@ -790,7 +975,7 @@ fn on_win_event(app: &mut App, event: u32, id: isize) {
         EVENT_OBJECT_DESTROY | EVENT_OBJECT_HIDE => {
             if event == EVENT_OBJECT_DESTROY {
                 app.handled.remove(&id);
-                app.claims.remove(&id);
+                app.layouts.retain_windows(|w| w != id);
             }
             app.pending.remove(&id);
             app.verify.remove(&id);
@@ -803,11 +988,11 @@ fn on_win_event(app: &mut App, event: u32, id: isize) {
 
 /// Write the layout if it changed. Returns true if the file was written.
 fn write_layout(app: &mut App) -> bool {
-    let json = app.layout.to_json();
+    let json = app.layouts.to_json();
     if json == app.last_saved {
         return false;
     }
-    match app.layout.save(&app.layout_path) {
+    match app.layouts.save(&app.layout_path) {
         Ok(()) => {
             app.last_saved = json;
             true
@@ -831,12 +1016,12 @@ fn snapshot(app: &mut App) -> usize {
     // The current positions are the wanted ones now: stop moving windows.
     app.verify.clear();
     app.pending.clear();
-    for l in &live {
-        app.handled.insert(l.hwnd);
-        app.claims.insert(l.hwnd, l.entry.identity.clone());
-    }
+    let ids: Vec<isize> = live.iter().map(|l| l.hwnd).collect();
     let entries: Vec<Entry> = live.into_iter().map(|l| l.entry).collect();
-    app.layout.merge(entries);
+    app.handled.extend(&ids);
+    let layout = &mut app.layouts.active;
+    layout.capture(&ids, entries, &mons, logger::now_secs());
+    app.fit = layout.fit(&mons);
     write_layout(app);
     mark_saved(app);
     refresh_watch_timers(app);
@@ -845,7 +1030,7 @@ fn snapshot(app: &mut App) -> usize {
 }
 
 fn is_watching(app: &App, now: Instant) -> bool {
-    if app.layout.is_empty() {
+    if app.layouts.active.is_empty() {
         return false;
     }
     app.cfg.watch_always || app.watch_until.is_some_and(|t| now < t)
@@ -857,7 +1042,7 @@ fn refresh_watch_timers(app: &mut App) {
         let _ = KillTimer(app.hwnd, TIMER_WATCH_END);
         let _ = KillTimer(app.hwnd, TIMER_SCAN);
     }
-    if app.layout.is_empty() {
+    if app.layouts.active.is_empty() {
         app.watch_until = None;
         app.pending.clear();
         return;
@@ -865,14 +1050,14 @@ fn refresh_watch_timers(app: &mut App) {
     if app.cfg.watch_always {
         app.watch_until = None;
         unsafe {
-            SetTimer(app.hwnd, TIMER_SCAN, 3_000, None);
+            SetCoalescableTimer(app.hwnd, TIMER_SCAN, SCAN_MS, None, SCAN_TOLERANCE_MS);
         }
     } else if app.cfg.restore_watch_minutes > 0 {
         let mins = app.cfg.restore_watch_minutes;
         app.watch_until = Some(Instant::now() + Duration::from_secs(mins as u64 * 60));
         unsafe {
             SetTimer(app.hwnd, TIMER_WATCH_END, mins * 60_000, None);
-            SetTimer(app.hwnd, TIMER_SCAN, 3_000, None);
+            SetCoalescableTimer(app.hwnd, TIMER_SCAN, SCAN_MS, None, SCAN_TOLERANCE_MS);
         }
     } else {
         app.watch_until = None;
@@ -880,53 +1065,184 @@ fn refresh_watch_timers(app: &mut App) {
     }
 }
 
+/// Put a window at the place of a saved entry and keep an eye on it. Returns
+/// false if Windows refuses (e.g. windows of elevated apps).
+fn place(app: &mut App, id: isize, entry: usize, mons: &[MonitorDesc]) -> bool {
+    app.handled.insert(id);
+    let certain = app
+        .layouts
+        .active
+        .claims
+        .get(&id)
+        .is_some_and(|a| a.certain && a.entry == entry);
+    app.layouts
+        .active
+        .claims
+        .insert(id, Assigned { entry, certain });
+    let placement = app.layouts.active.windows[entry].placement.clone();
+    match winapi::apply(id, &placement, mons) {
+        Applied::Done => {
+            app.pending.remove(&id);
+            schedule_verify(app, id, placement);
+            true
+        }
+        Applied::Busy => {
+            let mut p = app
+                .pending
+                .remove(&id)
+                .unwrap_or_else(|| Pending::at(Instant::now()));
+            p.busy += 1;
+            if p.busy <= BUSY_RETRIES {
+                p.due = Instant::now() + Duration::from_secs(1);
+                queue(app, id, p);
+            }
+            true
+        }
+        Applied::Failed => {
+            app.pending.remove(&id);
+            false
+        }
+    }
+}
+
+/// Look at a window again at `p.due`.
+fn queue(app: &mut App, id: isize, p: Pending) {
+    // Do not restart a running timer: many windows in a row (as after login)
+    // would postpone it again and again.
+    if app.pending.is_empty() {
+        unsafe {
+            SetTimer(app.hwnd, TIMER_APPLY, 400, None);
+        }
+    }
+    app.pending.insert(id, p);
+}
+
+fn restore_manually(app: &mut App) -> usize {
+    let n = restore(app);
+    log_info!("Manuelle Wiederherstellung: {n} Fenster");
+    n
+}
+
 /// Apply the saved layout to all matching windows. Returns how many were applied.
-fn restore(app: &mut App, manual: bool) -> usize {
+fn restore(app: &mut App) -> usize {
     let mons = winapi::monitors();
-    if mons.is_empty() || app.layout.is_empty() {
+    app.fit = app.layouts.active.fit(&mons);
+    if mons.is_empty() || app.layouts.active.is_empty() {
         return 0;
     }
     let live = winapi::enumerate(&mons);
-    let live_ids: Vec<_> = live.iter().map(|l| l.entry.identity.clone()).collect();
-    let matches = app.layout.restore_plan(&live_ids);
+    let handles: Vec<isize> = live.iter().map(|l| l.hwnd).collect();
+    let ids: Vec<_> = live.iter().map(|l| l.entry.identity.clone()).collect();
+    let layout = &app.layouts.active;
+    let matches = layout.restore_plan_claimed(&ids, &layout.known_claims(&handles));
     let mut n = 0;
     for (l, m) in live.iter().zip(&matches) {
         if let Some(si) = m {
-            app.handled.insert(l.hwnd);
-            app.claims
-                .insert(l.hwnd, app.layout.windows[*si].identity.clone());
-            let placement = app.layout.windows[*si].placement.clone();
-            if winapi::apply(l.hwnd, &placement, &mons) {
-                n += 1;
-                schedule_verify(app, l.hwnd, placement);
-            }
+            n += usize::from(place(app, l.hwnd, *si, &mons));
         }
     }
     if n > 0 {
         mark_restored(app);
     }
-    if manual {
-        log_info!("Manuelle Wiederherstellung: {n} Fenster");
-    }
     publish(app, false);
     n
 }
 
+/// Activate another layout and arrange the windows. Returns their number.
+fn switch_layout(app: &mut App, i: usize) -> usize {
+    if app.layouts.switch(i) {
+        app.verify.clear();
+        write_layout(app);
+        refresh_watch_timers(app);
+    }
+    let n = restore(app);
+    log_info!(
+        "Layout „{}“ aktiviert: {n} Fenster",
+        app.layouts.active.label()
+    );
+    n
+}
+
+// -------------------------------------------------------------- monitors ----
+
+/// The layout to change to because it suits the monitors better, if any.
+fn better_layout(app: &App, mons: &[MonitorDesc]) -> Option<usize> {
+    app.layouts
+        .best_for(mons)
+        .filter(|&i| app.cfg.follow_monitors && i != app.layouts.position)
+}
+
+/// A monitor was attached, removed or changed.
+fn on_display_change(app: &mut App) {
+    let fit = app.layouts.active.fit(&winapi::monitors());
+    if fit < app.fit {
+        app.fit = fit;
+        // Windows takes care of the windows of a removed monitor.
+        app.verify.clear();
+    }
+    unsafe {
+        SetTimer(app.hwnd, TIMER_DISPLAY, DISPLAY_SETTLE_MS, None);
+    }
+    publish(app, false);
+}
+
+/// The monitors have not changed for a moment: put the windows in order if the
+/// saved layout is of use again, e.g. after docking or waking up.
+fn on_display_settled(app: &mut App) {
+    unsafe {
+        let _ = KillTimer(app.hwnd, TIMER_DISPLAY);
+    }
+    if !app.cfg.follow_monitors {
+        return;
+    }
+    let mons = winapi::monitors();
+    if let Some(best) = better_layout(app, &mons) {
+        let n = switch_layout(app, best);
+        balloon(app, &switched_text(app, n));
+    } else if app.layouts.active.fit(&mons) > app.fit {
+        let n = restore(app);
+        log_info!("Monitore gewechselt: {n} Fenster wiederhergestellt");
+    } else {
+        log_info!("Monitore gewechselt: nichts zu tun");
+    }
+}
+
+/// Take over the current windows without moving them.
+fn adopt(app: &mut App) {
+    let live = winapi::enumerate(&winapi::monitors());
+    let ids: Vec<_> = live.iter().map(|l| l.entry.identity.clone()).collect();
+    let matches = app.layouts.active.restore_plan(&ids);
+    for (l, m) in live.iter().zip(matches) {
+        app.handled.insert(l.hwnd);
+        if let Some(entry) = m {
+            let certain = false;
+            app.layouts
+                .active
+                .claims
+                .insert(l.hwnd, Assigned { entry, certain });
+        }
+    }
+}
+
 /// Re-check a restored window a few times and re-apply if the app moved it.
 fn schedule_verify(app: &mut App, hwnd: isize, placement: Placement) {
+    if app.verify.is_empty() {
+        unsafe {
+            SetTimer(app.hwnd, TIMER_VERIFY, 500, None);
+        }
+    }
     let due = Instant::now() + Duration::from_millis(VERIFY_DELAYS_MS[0]);
     app.verify.insert(
         hwnd,
         Verify {
             due,
             done: 0,
+            busy: 0,
             placement,
             confirmed: false,
+            moved_back: false,
         },
     );
-    unsafe {
-        SetTimer(app.hwnd, TIMER_VERIFY, 500, None);
-    }
 }
 
 fn process_verify(app: &mut App) {
@@ -942,44 +1258,11 @@ fn process_verify(app: &mut App) {
         let live = winapi::enumerate(&mons);
         let plan = plan_for(app, &live);
         for id in due {
-            let Some(mut v) = app.verify.remove(&id) else {
+            let Some(v) = app.verify.remove(&id) else {
                 continue;
             };
-            // The title is often only final once the app has loaded (Outlook,
-            // Teams): move over to the entry that really belongs to the window.
-            let entry = live
-                .iter()
-                .position(|l| l.hwnd == id)
-                .and_then(|i| plan[i])
-                .map(|si| app.layout.windows[si].clone());
-            let mut reassigned = false;
-            if let Some(e) = entry {
-                if app.claims.get(&id) != Some(&e.identity) {
-                    log_info!("Fenster neu zugeordnet: {}", e.identity.title);
-                    app.claims.insert(id, e.identity);
-                    v.placement = e.placement;
-                    v.confirmed = false;
-                    reassigned = true;
-                }
-            }
-            let want_min = v.placement.state == ShowState::Minimized;
-            if v.confirmed && winapi::is_minimized(id) != want_min {
-                // It was in place already, so the user minimized or opened it.
-                continue;
-            }
-            if winapi::is_applied(id, &v.placement, &mons) {
-                v.confirmed = true;
-            } else if (reassigned || v.done < REAPPLY_CHECKS)
-                && winapi::apply(id, &v.placement, &mons)
-            {
-                log_info!(
-                    "Fenster nach dem Start erneut positioniert (Versuch {})",
-                    v.done + 1
-                );
-            }
-            v.done += 1;
-            if let Some(delay) = VERIFY_DELAYS_MS.get(v.done) {
-                v.due = now + Duration::from_millis(delay - VERIFY_DELAYS_MS[v.done - 1]);
+            let entry = live.iter().position(|l| l.hwnd == id).and_then(|i| plan[i]);
+            if let Some(v) = verify_window(app, id, v, entry, &mons) {
                 app.verify.insert(id, v);
             }
         }
@@ -991,6 +1274,73 @@ fn process_verify(app: &mut App) {
     }
 }
 
+/// One check of a restored window. Returns the state for the next check or
+/// `None` if the window is left alone from now on.
+fn verify_window(
+    app: &mut App,
+    id: isize,
+    mut v: Verify,
+    entry: Option<usize>,
+    mons: &[MonitorDesc],
+) -> Option<Verify> {
+    // The title is often only final once the app has loaded (Outlook, Teams):
+    // move over to the entry that really belongs to the window.
+    let mut reassigned = false;
+    if let Some(entry) =
+        entry.filter(|&e| app.layouts.active.claims.get(&id).map(|a| a.entry) != Some(e))
+    {
+        let e = &app.layouts.active.windows[entry];
+        log_info!("Fenster neu zugeordnet: {}", e.identity.title);
+        v.placement = e.placement.clone();
+        v.confirmed = false;
+        v.moved_back = false;
+        reassigned = true;
+        let certain = false;
+        app.layouts
+            .active
+            .claims
+            .insert(id, Assigned { entry, certain });
+    }
+    let want_min = v.placement.state == ShowState::Minimized;
+    if v.confirmed && winapi::is_minimized(id) != want_min {
+        // It was in place already, so the user minimized or opened it.
+        return None;
+    }
+    if winapi::is_applied(id, &v.placement, mons) {
+        v.confirmed = true;
+    } else if reassigned || v.done < REAPPLY_CHECKS {
+        if v.moved_back && winapi::is_foreground(id) {
+            // Moved away again while in use: that is the user, not the app.
+            return None;
+        }
+        let before = winapi::window_rect(id);
+        match winapi::apply(id, &v.placement, mons) {
+            Applied::Busy if v.busy < BUSY_RETRIES => {
+                v.busy += 1;
+                v.due = Instant::now() + Duration::from_secs(1);
+                return Some(v);
+            }
+            Applied::Done if winapi::window_rect(id) == before => {
+                // The app insists on its own size: this is as close as it gets.
+                v.confirmed = true;
+            }
+            Applied::Done => {
+                v.moved_back = v.confirmed;
+                log_info!(
+                    "Fenster nach dem Start erneut positioniert (Versuch {})",
+                    v.done + 1
+                );
+            }
+            Applied::Busy | Applied::Failed => {}
+        }
+    }
+    v.busy = 0;
+    v.done += 1;
+    let delay = VERIFY_DELAYS_MS.get(v.done)? - VERIFY_DELAYS_MS[v.done - 1];
+    v.due = Instant::now() + Duration::from_millis(delay);
+    Some(v)
+}
+
 /// Match live windows to saved entries, keeping existing assignments.
 fn plan_for(app: &App, live: &[winapi::Live]) -> Vec<Option<usize>> {
     let ids: Vec<Identity> = live.iter().map(|l| l.entry.identity.clone()).collect();
@@ -1000,17 +1350,13 @@ fn plan_for(app: &App, live: &[winapi::Live]) -> Vec<Option<usize>> {
             if !app.handled.contains(&l.hwnd) {
                 return Claim::Free;
             }
-            let entry = app
-                .claims
-                .get(&l.hwnd)
-                .and_then(|id| app.layout.position_of(id));
-            match entry {
-                Some(si) if app.verify.contains_key(&l.hwnd) => Claim::Soft(si),
-                _ => Claim::Settled(entry),
+            match app.layouts.active.claims.get(&l.hwnd) {
+                Some(a) if !a.certain && app.verify.contains_key(&l.hwnd) => Claim::Soft(a.entry),
+                a => Claim::Settled(a.map(|a| a.entry)),
             }
         })
         .collect();
-    app.layout.restore_plan_claimed(&ids, &claims)
+    app.layouts.active.restore_plan_claimed(&ids, &claims)
 }
 
 /// Restore windows that appeared recently.
@@ -1019,41 +1365,48 @@ fn process_pending(app: &mut App) {
     let due: Vec<isize> = app
         .pending
         .iter()
-        .filter(|(_, (t, _))| *t <= now)
+        .filter(|(_, p)| p.due <= now)
         .map(|(k, _)| *k)
         .collect();
-    if !due.is_empty() {
+    let (ready, waiting): (Vec<_>, Vec<_>) =
+        due.into_iter().partition(|&id| winapi::is_tracked(id));
+    for id in waiting {
+        match app.pending.get_mut(&id) {
+            // Already has its entry, but the app stopped reacting.
+            Some(p) if p.busy > 0 && p.busy < BUSY_RETRIES && winapi::exists(id) => {
+                p.busy += 1;
+                p.due = now + Duration::from_secs(1);
+            }
+            // Still hidden, cloaked or untitled.
+            _ => {
+                retry_pending(app, id, &[1; APPEAR_RETRIES]);
+            }
+        }
+    }
+    if !ready.is_empty() {
         let mons = winapi::monitors();
         let live = winapi::enumerate(&mons);
         let matches = plan_for(app, &live);
         let mut restored_any = false;
-        for id in due {
-            let (_, attempts) = app.pending.remove(&id).unwrap_or((now, 0));
+        for id in ready {
             let found = live.iter().position(|l| l.hwnd == id);
             match found.and_then(|i| matches[i]) {
                 Some(si) => {
-                    let placement = app.layout.windows[si].placement.clone();
-                    if winapi::apply(id, &placement, &mons) {
-                        schedule_verify(app, id, placement);
+                    let first = app.pending.get(&id).is_none_or(|p| p.busy == 0);
+                    if place(app, id, si, &mons) {
                         restored_any = true;
-                        log_info!(
-                            "Spätes Fenster wiederhergestellt: {}",
-                            app.layout.windows[si].identity.title
-                        );
+                        if first {
+                            log_info!(
+                                "Fenster wiederhergestellt: {}",
+                                app.layouts.active.windows[si].identity.title
+                            );
+                        }
                     }
-                    app.handled.insert(id);
-                    app.claims
-                        .insert(id, app.layout.windows[si].identity.clone());
-                }
-                None if attempts < 5 => {
-                    // Window may still be cloaked/untitled or initializing; retry shortly.
-                    app.pending
-                        .insert(id, (now + Duration::from_millis(1000), attempts + 1));
                 }
                 None => {
-                    // Only mark as handled if the window actually appeared in enumeration
-                    // (otherwise a still-hidden window would be permanently skipped).
-                    if found.is_some() {
+                    if !retry_pending(app, id, &MATCH_RETRY_SECS) {
+                        // Not part of the layout. Without this it would jump away
+                        // as soon as another window frees an entry.
                         app.handled.insert(id);
                     }
                 }
@@ -1071,8 +1424,27 @@ fn process_pending(app: &mut App) {
     }
 }
 
-/// Periodic fallback scan: catches newly opened windows whose `EVENT_OBJECT_SHOW`
-/// fired before the window was visible/uncloaked or was missed altogether.
+/// Look at a pending window again after the next pause (seconds). Drops it and
+/// returns false if there is none left.
+fn retry_pending(app: &mut App, id: isize, pauses: &[u64]) -> bool {
+    let Some(p) = app.pending.get_mut(&id) else {
+        return false;
+    };
+    match pauses.get(p.tries) {
+        Some(secs) => {
+            p.tries += 1;
+            p.due = Instant::now() + Duration::from_secs(*secs);
+            true
+        }
+        None => {
+            app.pending.remove(&id);
+            false
+        }
+    }
+}
+
+/// Periodic fallback scan: catches windows whose events were missed or that
+/// became usable (visible, titled) only later.
 fn scan_unhandled(app: &mut App) {
     if !is_watching(app, Instant::now()) {
         unsafe {
@@ -1080,35 +1452,15 @@ fn scan_unhandled(app: &mut App) {
         }
         return;
     }
-    let mons = winapi::monitors();
-    if mons.is_empty() {
-        return;
-    }
-    let live = winapi::enumerate(&mons);
-    let matches = plan_for(app, &live);
-    let mut restored_any = false;
-    for (l, m) in live.iter().zip(&matches) {
-        if app.handled.contains(&l.hwnd) || app.pending.contains_key(&l.hwnd) {
-            continue;
+    app.handled.retain(|&id| winapi::exists(id));
+    app.layouts.retain_windows(winapi::exists);
+    let new = winapi::new_windows(|id| app.handled.contains(&id) || app.pending.contains_key(&id));
+    if !new.is_empty() {
+        let now = Instant::now();
+        for id in new {
+            queue(app, id, Pending::at(now));
         }
-        if let Some(si) = m {
-            let placement = app.layout.windows[*si].placement.clone();
-            if winapi::apply(l.hwnd, &placement, &mons) {
-                schedule_verify(app, l.hwnd, placement);
-                restored_any = true;
-                log_info!(
-                    "Fenster beim Abgleich wiederhergestellt: {}",
-                    app.layout.windows[*si].identity.title
-                );
-            }
-            app.handled.insert(l.hwnd);
-            app.claims
-                .insert(l.hwnd, app.layout.windows[*si].identity.clone());
-        }
-    }
-    if restored_any {
-        mark_restored(app);
-        publish(app, false);
+        process_pending(app);
     }
 }
 
@@ -1118,12 +1470,7 @@ fn start_update_check(source: UpdateSource) {
     if UPDATE_RUNNING.swap(true, Ordering::SeqCst) {
         return;
     }
-    let Some(exe) = with_app(|app| {
-        app.cfg.last_update_check = logger::now_secs();
-        save_config(app);
-        publish(app, false);
-        app.exe.clone()
-    }) else {
+    let Some(exe) = with_app(|app| app.exe.clone()) else {
         UPDATE_RUNNING.store(false, Ordering::SeqCst);
         return;
     };
@@ -1134,6 +1481,20 @@ fn start_update_check(source: UpdateSource) {
     });
 }
 
+/// Only a successful check counts for the "once a day" rule.
+fn on_update_result(app: &mut App, ok: bool, auto: bool) {
+    if ok {
+        app.cfg.last_update_check = logger::now_secs();
+        save_config(app);
+        publish(app, false);
+    } else if auto && app.update_retries < UPDATE_RETRIES {
+        app.update_retries += 1;
+        unsafe {
+            SetTimer(app.hwnd, TIMER_UPDATE, UPDATE_RETRY_MS, None);
+        }
+    }
+}
+
 fn set_update_status(status: UpdateStatus) {
     bridge().update(|s| s.update = status);
 }
@@ -1141,7 +1502,16 @@ fn set_update_status(status: UpdateStatus) {
 fn update_flow(source: UpdateSource, exe: &std::path::Path) {
     // The GUI shows results itself; message boxes are for the tray menu only.
     let manual = source == UpdateSource::Tray;
-    let update = match updater::check(APP_VERSION) {
+    let result = updater::check(APP_VERSION);
+    unsafe {
+        let _ = PostMessageW(
+            hwnd_from(MAIN_HWND.load(Ordering::SeqCst)),
+            WM_APP_UPDATE_RESULT,
+            WPARAM(usize::from(result.is_ok())),
+            LPARAM(isize::from(source == UpdateSource::Auto)),
+        );
+    }
+    let update = match result {
         Ok(Some(u)) => u,
         Ok(None) => {
             log_info!("Kein Update verfügbar");
@@ -1235,6 +1605,21 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             Some(LRESULT(0))
         }
+        WM_APP_UPDATE_RESULT => {
+            with_app(|app| on_update_result(app, wp.0 != 0, lp.0 != 0));
+            Some(LRESULT(0))
+        }
+        WM_DISPLAYCHANGE => {
+            // Sent, not posted: it can arrive while the state is in use.
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_APP_DISPLAY, WPARAM(0), LPARAM(0));
+            }
+            None
+        }
+        WM_APP_DISPLAY => {
+            with_app(on_display_change);
+            Some(LRESULT(0))
+        }
         WM_APP_WINEVENT => {
             let event = wp.0 as u32;
             with_app(|app| on_win_event(app, event, lp.0));
@@ -1247,6 +1632,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 TIMER_TRAY => tray_check(app),
                 TIMER_VERIFY => process_verify(app),
                 TIMER_SCAN => scan_unhandled(app),
+                TIMER_DISPLAY => on_display_settled(app),
                 TIMER_WATCH_END => {
                     unsafe {
                         let _ = KillTimer(app.hwnd, TIMER_WATCH_END);

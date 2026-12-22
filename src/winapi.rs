@@ -8,13 +8,20 @@ use crate::layout::Entry;
 use crate::matching::Identity;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::time::Duration;
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, BOOL, FILETIME, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, SetLastError, BOOL, ERROR_ACCESS_DENIED,
+    ERROR_INVALID_WINDOW_HANDLE, FILETIME, HWND, LPARAM, RECT, WIN32_ERROR, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, DISPLAY_DEVICEW, HDC, HMONITOR,
     MONITORINFO, MONITORINFOEXW,
+};
+use windows::Win32::Storage::Packaging::Appx::{
+    GetPackagePathByFullName, GetPackagesByPackageFamily,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -29,12 +36,14 @@ use windows::Win32::UI::HiDpi::{
     MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetShellWindow, GetWindow, GetWindowLongW, GetWindowPlacement,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic,
-    IsWindowVisible, IsZoomed, SetWindowPlacement, SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_OWNER,
-    SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SW_SHOWMAXIMIZED,
-    SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WINDOWPLACEMENT_FLAGS,
-    WPF_RESTORETOMAXIMIZED, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    EnumWindows, GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongW,
+    GetWindowPlacement, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow,
+    IsIconic, IsWindow, IsWindowVisible, IsZoomed, SendMessageTimeoutW, SetWindowPlacement,
+    SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_OWNER, SET_WINDOW_POS_FLAGS, SMTO_ABORTIFHUNG,
+    SMTO_BLOCK, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SW_SHOWMAXIMIZED,
+    SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WINDOWPLACEMENT,
+    WINDOWPLACEMENT_FLAGS, WM_NULL, WPF_RESTORETOMAXIMIZED, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
 };
 
 /// A tracked live window together with its current saved-form entry.
@@ -171,32 +180,38 @@ fn placement_of(hwnd: HWND) -> Option<WINDOWPLACEMENT> {
     Some(wp)
 }
 
-/// Build the saved-form entry of a window if it is a tracked application window.
-fn describe_window(
-    hwnd: HWND,
-    mons: &[MonitorDesc],
-    own_pid: u32,
-    cache: &mut HashMap<u32, Option<String>>,
-) -> Option<Entry> {
+/// Tool windows, tooltips, menus and dialogs are never tracked. This looks at
+/// the window styles only and is cheap enough for every window event.
+pub fn is_main_window(hwnd: HWND) -> bool {
     unsafe {
-        if !IsWindowVisible(hwnd).as_bool() {
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        ex & WS_EX_APPWINDOW.0 != 0
+            || (ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) == 0
+                && GetWindow(hwnd, GW_OWNER).map_or(true, |o| o.0.is_null()))
+    }
+}
+
+/// What is known about a tracked window before looking at its process.
+struct Tracked {
+    facts: WindowFacts,
+    pid: u32,
+    placement: WINDOWPLACEMENT,
+    rect: Rect,
+}
+
+fn track(hwnd: HWND) -> Option<Tracked> {
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || !is_main_window(hwnd) {
             return None;
         }
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        let mut cloaked = 0u32;
-        let _ = DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            &mut cloaked as *mut u32 as *mut c_void,
-            std::mem::size_of::<u32>() as u32,
-        );
         let hung = IsHungAppWindow(hwnd).as_bool();
         let mut facts = WindowFacts {
             visible: true,
             tool_window: ex & WS_EX_TOOLWINDOW.0 != 0,
             app_window_flag: ex & WS_EX_APPWINDOW.0 != 0,
             no_activate: ex & WS_EX_NOACTIVATE.0 != 0,
-            cloaked: cloaked != 0,
+            cloaked: is_cloaked(hwnd),
             hung,
             has_owner: GetWindow(hwnd, GW_OWNER)
                 .map(|h| !h.0.is_null())
@@ -208,7 +223,7 @@ fn describe_window(
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        facts.own_process = pid == own_pid;
+        facts.own_process = pid == GetCurrentProcessId();
         let mut cls = [0u16; 256];
         let n = GetClassNameW(hwnd, &mut cls);
         facts.class_name = String::from_utf16_lossy(&cls[..n.max(0) as usize]);
@@ -218,78 +233,120 @@ fn describe_window(
         let mut wr = RECT::default();
         GetWindowRect(hwnd, &mut wr).ok()?;
         let wp = placement_of(hwnd)?;
-        let minimized = wp.showCmd == 2;
-        let (off_x, off_y) = workspace_offset(mons);
-        let normal_ws = to_rect(&wp.rcNormalPosition);
-        facts.width = if minimized {
-            normal_ws.w
-        } else {
-            wr.right - wr.left
-        };
-        facts.height = if minimized {
-            normal_ws.h
-        } else {
-            wr.bottom - wr.top
-        };
-        if !should_track(&facts) {
-            return None;
-        }
-        let exe = process_path(pid, cache)?;
-
-        let maximized = wp.showCmd == 3;
-        let state = if minimized {
-            ShowState::Minimized
-        } else if maximized {
-            ShowState::Maximized
-        } else {
-            ShowState::Normal
-        };
-        // Normal windows: exact screen rect. Others: workspace rect -> screen.
-        let rect = if state == ShowState::Normal {
-            to_rect(&wr)
-        } else {
-            Rect::new(
-                normal_ws.x + off_x,
-                normal_ws.y + off_y,
-                normal_ws.w,
-                normal_ws.h,
-            )
-        };
-        let probe = if state == ShowState::Maximized {
-            to_rect(&wr)
+        let rect = to_rect(&wr);
+        let size = if wp.showCmd == SW_SHOWMINIMIZED.0 as u32 {
+            to_rect(&wp.rcNormalPosition)
         } else {
             rect
         };
-        let mon = monitor_for_rect(&probe, mons)?;
-        Some(Entry {
-            identity: Identity {
-                exe_path: exe,
-                class_name: facts.class_name,
-                title: facts.title,
-            },
-            placement: Placement {
-                state,
-                restore_maximized: minimized && wp.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0,
-                rect,
-                monitor: MonitorRef::from_desc(mon),
-            },
-            ignored: false,
-            launch: true,
+        facts.width = size.w;
+        facts.height = size.h;
+        should_track(&facts).then_some(Tracked {
+            facts,
+            pid,
+            placement: wp,
+            rect,
         })
     }
+}
+
+/// Build the saved-form entry of a window if it is a tracked application window.
+fn describe_window(
+    hwnd: HWND,
+    mons: &[MonitorDesc],
+    cache: &mut HashMap<u32, Option<String>>,
+) -> Option<Entry> {
+    let t = track(hwnd)?;
+    let exe = process_path(t.pid, cache)?;
+    let wp = &t.placement;
+    let state = if wp.showCmd == SW_SHOWMINIMIZED.0 as u32 {
+        ShowState::Minimized
+    } else if wp.showCmd == SW_SHOWMAXIMIZED.0 as u32 {
+        ShowState::Maximized
+    } else {
+        ShowState::Normal
+    };
+    // Normal windows: exact screen rect. Others: workspace rect -> screen.
+    let rect = if state == ShowState::Normal {
+        t.rect
+    } else {
+        let (off_x, off_y) = workspace_offset(mons);
+        let ws = to_rect(&wp.rcNormalPosition);
+        Rect::new(ws.x + off_x, ws.y + off_y, ws.w, ws.h)
+    };
+    let probe = if state == ShowState::Maximized {
+        t.rect
+    } else {
+        rect
+    };
+    let mon = monitor_for_rect(&probe, mons)?;
+    Some(Entry {
+        identity: Identity {
+            exe_path: exe,
+            class_name: t.facts.class_name,
+            title: t.facts.title,
+        },
+        placement: Placement {
+            state,
+            restore_maximized: state == ShowState::Minimized
+                && wp.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0,
+            rect,
+            monitor: MonitorRef::from_desc(mon),
+        },
+        ignored: false,
+        launch: true,
+    })
+}
+
+/// True if the window is an application window that can be saved and restored.
+pub fn is_tracked(id: isize) -> bool {
+    track(hwnd_from(id)).is_some()
+}
+
+/// Tracked windows except those for which `known` is true. Much cheaper than
+/// [`enumerate`], because known windows are skipped right away.
+pub fn new_windows(known: impl Fn(isize) -> bool) -> Vec<isize> {
+    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let v = &mut *(lp.0 as *mut Vec<isize>);
+        if IsWindowVisible(hwnd).as_bool() {
+            v.push(hwnd.0 as isize);
+        }
+        BOOL(1)
+    }
+    let mut v: Vec<isize> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut v as *mut _ as isize));
+    }
+    v.retain(|&id| !known(id) && is_tracked(id));
+    v
+}
+
+/// True as long as the window exists.
+pub fn exists(id: isize) -> bool {
+    unsafe { IsWindow(hwnd_from(id)).as_bool() }
+}
+
+pub fn is_foreground(id: isize) -> bool {
+    unsafe { GetForegroundWindow() == hwnd_from(id) }
+}
+
+/// Current window rectangle in screen coordinates.
+pub fn window_rect(id: isize) -> Option<Rect> {
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(hwnd_from(id), &mut r).ok()? };
+    Some(to_rect(&r))
 }
 
 /// Enumerate all tracked top-level windows.
 pub fn enumerate(mons: &[MonitorDesc]) -> Vec<Live> {
     struct Ctx<'a> {
         mons: &'a [MonitorDesc],
-        pid: u32,
         cache: HashMap<u32, Option<String>>,
         out: Vec<Live>,
     }
     unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
         let ctx = &mut *(lp.0 as *mut Ctx);
-        if let Some(entry) = describe_window(hwnd, ctx.mons, ctx.pid, &mut ctx.cache) {
+        if let Some(entry) = describe_window(hwnd, ctx.mons, &mut ctx.cache) {
             ctx.out.push(Live {
                 hwnd: hwnd.0 as isize,
                 entry,
@@ -299,7 +356,6 @@ pub fn enumerate(mons: &[MonitorDesc]) -> Vec<Live> {
     }
     let mut ctx = Ctx {
         mons,
-        pid: unsafe { GetCurrentProcessId() },
         cache: HashMap::new(),
         out: Vec::new(),
     };
@@ -307,6 +363,53 @@ pub fn enumerate(mons: &[MonitorDesc]) -> Vec<Live> {
         let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
     }
     ctx.out
+}
+
+/// Programs with application windows that [`enumerate`] has to leave out right
+/// now because they are busy or on another virtual desktop.
+pub fn unreadable_exes() -> Vec<String> {
+    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let pids = &mut *(lp.0 as *mut Vec<u32>);
+        let mut title = [0u16; 2];
+        if IsWindowVisible(hwnd).as_bool()
+            && is_main_window(hwnd)
+            && (is_cloaked(hwnd) || IsHungAppWindow(hwnd).as_bool())
+            && GetWindowTextW(hwnd, &mut title) > 0
+        {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            pids.push(pid);
+        }
+        BOOL(1)
+    }
+    let mut pids: Vec<u32> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut pids as *mut _ as isize));
+    }
+    process_paths(pids)
+}
+
+fn process_paths(mut pids: Vec<u32>) -> Vec<String> {
+    pids.sort_unstable();
+    pids.dedup();
+    let mut cache = HashMap::new();
+    pids.into_iter()
+        .filter_map(|p| process_path(p, &mut cache))
+        .collect()
+}
+
+/// Hidden by Windows although "visible", e.g. on another virtual desktop.
+fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    unsafe {
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+    cloaked != 0
 }
 
 /// Executable paths of all running processes this user may query.
@@ -336,18 +439,11 @@ pub fn running_exes() -> Vec<String> {
 pub fn windowed_exes() -> Vec<String> {
     unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
         let pids = &mut *(lp.0 as *mut Vec<u32>);
-        let mut cloaked = 0u32;
-        let _ = DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            &mut cloaked as *mut u32 as *mut c_void,
-            std::mem::size_of::<u32>() as u32,
-        );
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
         let tool = ex & WS_EX_TOOLWINDOW.0 != 0 && ex & WS_EX_APPWINDOW.0 == 0;
         let mut title = [0u16; 2];
         if IsWindowVisible(hwnd).as_bool()
-            && cloaked == 0
+            && !is_cloaked(hwnd)
             && !tool
             && GetWindowTextW(hwnd, &mut title) > 0
         {
@@ -361,12 +457,39 @@ pub fn windowed_exes() -> Vec<String> {
     unsafe {
         let _ = EnumWindows(Some(cb), LPARAM(&mut pids as *mut _ as isize));
     }
-    pids.sort_unstable();
-    pids.dedup();
-    let mut cache = HashMap::new();
-    pids.into_iter()
-        .filter_map(|p| process_path(p, &mut cache))
-        .collect()
+    process_paths(pids)
+}
+
+/// Install folder of a Store/MSIX package for the current user. The folder name
+/// contains the version, so a saved path is outdated after every app update.
+pub fn package_root(family: &str) -> Option<PathBuf> {
+    let family: Vec<u16> = family.encode_utf16().chain(std::iter::once(0)).collect();
+    let family = PCWSTR(family.as_ptr());
+    unsafe {
+        let (mut count, mut len) = (0u32, 0u32);
+        let _ = GetPackagesByPackageFamily(family, &mut count, None, &mut len, PWSTR::null());
+        if count == 0 || len == 0 {
+            return None;
+        }
+        let mut names = vec![PWSTR::null(); count as usize];
+        let mut buf = vec![0u16; len as usize];
+        GetPackagesByPackageFamily(
+            family,
+            &mut count,
+            Some(names.as_mut_ptr()),
+            &mut len,
+            PWSTR(buf.as_mut_ptr()),
+        )
+        .ok()
+        .ok()?;
+        let full = PCWSTR(names.first()?.0);
+        let mut path = vec![0u16; 1024];
+        let mut len = path.len() as u32;
+        GetPackagePathByFullName(full, &mut len, PWSTR(path.as_mut_ptr()))
+            .ok()
+            .ok()?;
+        Some(PathBuf::from(from_wide(&path)))
+    }
 }
 
 /// How long the desktop shell (Explorer) is running, i.e. roughly the time
@@ -422,7 +545,10 @@ pub fn is_applied(id: isize, p: &Placement, mons: &[MonitorDesc]) -> bool {
     let Some(res) = resolve(p, mons) else {
         return true;
     };
-    let hwnd = hwnd_from(id);
+    is_at(hwnd_from(id), p, &res.rect, mons)
+}
+
+fn is_at(hwnd: HWND, p: &Placement, rect: &Rect, mons: &[MonitorDesc]) -> bool {
     unsafe {
         match p.state {
             ShowState::Normal => {
@@ -430,7 +556,7 @@ pub fn is_applied(id: isize, p: &Placement, mons: &[MonitorDesc]) -> bool {
                     return false;
                 }
                 let mut cur = RECT::default();
-                GetWindowRect(hwnd, &mut cur).is_ok() && to_rect(&cur) == res.rect
+                GetWindowRect(hwnd, &mut cur).is_ok() && to_rect(&cur) == *rect
             }
             ShowState::Maximized => {
                 if !IsZoomed(hwnd).as_bool() {
@@ -439,7 +565,7 @@ pub fn is_applied(id: isize, p: &Placement, mons: &[MonitorDesc]) -> bool {
                 let mut cur = RECT::default();
                 GetWindowRect(hwnd, &mut cur).is_ok()
                     && monitor_for_rect(&to_rect(&cur), mons)
-                        .zip(monitor_for_rect(&res.rect, mons))
+                        .zip(monitor_for_rect(rect, mons))
                         .is_some_and(|(a, b)| a.gdi_name == b.gdi_name)
             }
             ShowState::Minimized => IsIconic(hwnd).as_bool(),
@@ -447,15 +573,64 @@ pub fn is_applied(id: isize, p: &Placement, mons: &[MonitorDesc]) -> bool {
     }
 }
 
-/// Apply a saved placement to a window. Returns true if the window was
-/// touched successfully (or already in place).
-pub fn apply(id: isize, p: &Placement, mons: &[MonitorDesc]) -> bool {
+/// Result of [`apply`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Applied {
+    /// Moved successfully or already in place.
+    Done,
+    /// The app does not react right now (still loading); try again later.
+    Busy,
+    Failed,
+}
+
+/// How long an app may take to answer before it counts as busy.
+const RESPONSE_MS: u32 = 150;
+
+/// Moving a window waits for its app. Ask first, so that a busy app does not
+/// block the tray icon and all other windows.
+fn responds(hwnd: HWND) -> bool {
+    unsafe {
+        SetLastError(WIN32_ERROR(0));
+        let r = SendMessageTimeoutW(
+            hwnd,
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            // BLOCK: messages arriving meanwhile would restart the time limit.
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            RESPONSE_MS,
+            None,
+        );
+        // Windows of elevated apps refuse the question: not busy, just locked.
+        r.0 != 0
+            || matches!(
+                GetLastError(),
+                ERROR_ACCESS_DENIED | ERROR_INVALID_WINDOW_HANDLE
+            )
+    }
+}
+
+/// Apply a saved placement to a window.
+pub fn apply(id: isize, p: &Placement, mons: &[MonitorDesc]) -> Applied {
     let Some(res) = resolve(p, mons) else {
-        return false;
+        return Applied::Failed;
     };
     let hwnd = hwnd_from(id);
+    if is_at(hwnd, p, &res.rect, mons) {
+        return Applied::Done;
+    }
+    if !responds(hwnd) {
+        return Applied::Busy;
+    }
+    if move_window(hwnd, p, &res.rect, mons) {
+        Applied::Done
+    } else {
+        Applied::Failed
+    }
+}
+
+fn move_window(hwnd: HWND, p: &Placement, rect: &Rect, mons: &[MonitorDesc]) -> bool {
     let off = workspace_offset(mons);
-    let rect = res.rect;
     unsafe {
         match p.state {
             ShowState::Normal => {
@@ -465,7 +640,7 @@ pub fn apply(id: isize, p: &Placement, mons: &[MonitorDesc]) -> bool {
                 // Twice: a DPI change on the first move may resize the window.
                 for _ in 0..2 {
                     let mut cur = RECT::default();
-                    if GetWindowRect(hwnd, &mut cur).is_ok() && to_rect(&cur) == rect {
+                    if GetWindowRect(hwnd, &mut cur).is_ok() && to_rect(&cur) == *rect {
                         return true;
                     }
                     let flags: SET_WINDOW_POS_FLAGS =
@@ -477,35 +652,21 @@ pub fn apply(id: isize, p: &Placement, mons: &[MonitorDesc]) -> bool {
                 true
             }
             ShowState::Maximized => {
-                if IsZoomed(hwnd).as_bool() {
-                    let mut cur = RECT::default();
-                    if GetWindowRect(hwnd, &mut cur).is_ok() {
-                        let same = monitor_for_rect(&to_rect(&cur), mons)
-                            .zip(monitor_for_rect(&rect, mons))
-                            .is_some_and(|(a, b)| a.gdi_name == b.gdi_name);
-                        if same {
-                            return true;
-                        }
-                    }
-                    // Restore first so Windows reliably moves the window onto the target monitor.
-                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                } else if IsIconic(hwnd).as_bool() {
+                // Restore first so Windows reliably moves the window onto the target monitor.
+                if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 }
                 let flags: SET_WINDOW_POS_FLAGS = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
                 let _ = SetWindowPos(hwnd, None, rect.x, rect.y, rect.w, rect.h, flags);
-                set_placement(hwnd, &rect, off, SW_SHOWMAXIMIZED.0, 0)
+                set_placement(hwnd, rect, off, SW_SHOWMAXIMIZED.0, 0)
             }
             ShowState::Minimized => {
-                if IsIconic(hwnd).as_bool() {
-                    return true;
-                }
                 let flags = if p.restore_maximized {
                     WPF_RESTORETOMAXIMIZED.0
                 } else {
                     0
                 };
-                set_placement(hwnd, &rect, off, SW_SHOWMINNOACTIVE.0, flags)
+                set_placement(hwnd, rect, off, SW_SHOWMINNOACTIVE.0, flags)
             }
         }
     }

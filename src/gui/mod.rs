@@ -22,5 +22,5 @@ mod other;
 #[cfg(not(windows))]
 pub(crate) use other::{format_local, open_url};
 
-#[cfg(all(not(windows), feature = "screenshots"))]
+#[cfg(feature = "screenshots")]
 pub mod demo;

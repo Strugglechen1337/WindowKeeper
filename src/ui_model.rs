@@ -3,9 +3,8 @@
 //! filtering helpers. The Win32/egui code only renders and forwards this.
 
 use crate::config::SettingsEdit;
-use crate::geometry::{Placement, ShowState};
-use crate::layout::Entry;
-use crate::matching::Identity;
+use crate::geometry::{monitor_for_rect, resolve, MonitorDesc, Placement, Rect, ShowState};
+use crate::layout::{Change, Entry, EntryRef, Unused};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -52,7 +51,19 @@ pub struct Snapshot {
     pub last_restore_at: u64,
     pub last_update_check: u64,
     pub watching: bool,
+    /// Names of all layouts and which one is active.
+    pub layouts: Vec<String>,
+    pub active: usize,
+    /// Entries of the active layout.
     pub entries: Vec<Entry>,
+    /// The active layout was saved with other monitors than those attached.
+    pub other_monitors: bool,
+    /// Change that can be undone (`true`: was undone and can be redone).
+    pub undo: Option<(Change, bool)>,
+    /// Answer to [`UiCommand::FindUnused`].
+    pub unused: Option<Unused>,
+    /// Monitors attached right now (for the layout preview).
+    pub monitors: Vec<MonitorDesc>,
     pub update: UpdateStatus,
     pub notice: Option<Notice>,
 }
@@ -67,6 +78,28 @@ impl Snapshot {
     }
 }
 
+/// Where restoring would put the windows on the attached monitors: indices into
+/// `entries` with screen rectangles, large ones first so that small ones stay
+/// visible on top. Minimized windows have no place on the screen.
+pub fn layout_preview(entries: &[Entry], monitors: &[MonitorDesc]) -> Vec<(usize, Rect)> {
+    let mut out: Vec<(usize, Rect)> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.placement.state != ShowState::Minimized)
+        .filter_map(|(i, e)| {
+            let rect = resolve(&e.placement, monitors)?.rect;
+            let maximized = e.placement.state == ShowState::Maximized;
+            Some(if maximized {
+                (i, monitor_for_rect(&rect, monitors)?.work)
+            } else {
+                (i, rect)
+            })
+        })
+        .collect();
+    out.sort_by_key(|(_, r)| std::cmp::Reverse(i64::from(r.w) * i64::from(r.h)));
+    out
+}
+
 // ------------------------------------------------------------- commands ----
 
 /// Requests from the UI thread, executed on the tray thread.
@@ -74,10 +107,23 @@ impl Snapshot {
 pub enum UiCommand {
     SaveLayout,
     RestoreAll,
-    RestoreEntry(Identity),
-    SetIgnored(Identity, bool),
-    SetLaunch(Identity, bool),
-    DeleteEntry(Identity),
+    RestoreEntry(EntryRef),
+    SetIgnored(EntryRef, bool),
+    SetLaunch(EntryRef, bool),
+    DeleteEntry(EntryRef),
+    /// Look for entries without an open window.
+    FindUnused,
+    /// Remove these entries (from [`Snapshot::unused`]).
+    CleanUp(Vec<EntryRef>),
+    /// Undo (or redo) the last change of the active layout.
+    Undo,
+    /// Activate the layout with this name and arrange the windows.
+    SwitchLayout(String),
+    /// Save the current windows as a new layout.
+    AddLayout(String),
+    RenameLayout(String),
+    /// Delete the active layout.
+    DeleteLayout,
     SetAutostart(bool),
     SetSettings(SettingsEdit),
     CheckUpdates,
@@ -223,6 +269,24 @@ pub fn format_datetime_de(unix: u64, utc_offset_secs: i64) -> String {
     )
 }
 
+/// `1 Eintrag`, `3 Einträge`
+pub fn entries_text(n: usize) -> String {
+    match n {
+        1 => "1 Eintrag".into(),
+        n => format!("{n} Einträge"),
+    }
+}
+
+/// Label of the undo button.
+pub fn undo_label(change: Change, redo: bool) -> &'static str {
+    match (change, redo) {
+        (_, true) => "Wiederholen",
+        (Change::Save, _) => "Speichern rückgängig",
+        (Change::CleanUp, _) => "Aufräumen rückgängig",
+        (Change::Delete, _) => "Löschen rückgängig",
+    }
+}
+
 /// File name of a Windows (or POSIX) path.
 pub fn exe_file_name(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
@@ -236,17 +300,15 @@ pub fn state_label(s: ShowState) -> &'static str {
     }
 }
 
-/// `x, y · Breite × Höhe`
+/// `Breite × Höhe bei x, y`
 pub fn position_text(p: &Placement) -> String {
     let r = &p.rect;
-    format!("{}, {}  ·  {} × {}", r.x, r.y, r.w, r.h)
+    format!("{} × {} bei {}, {}", r.w, r.h, r.x, r.y)
 }
 
-/// Human readable monitor name (GDI name like `\\.\DISPLAY1` -> `Monitor 1`).
-pub fn monitor_name(p: &Placement) -> String {
-    let m = &p.monitor;
-    let digits: String = m
-        .gdi_name
+/// Human readable name of a GDI device name (`\\.\DISPLAY1` -> `Monitor 1`).
+pub fn short_monitor_name(gdi_name: &str) -> String {
+    let digits: String = gdi_name
         .chars()
         .rev()
         .take_while(char::is_ascii_digit)
@@ -254,11 +316,17 @@ pub fn monitor_name(p: &Placement) -> String {
         .into_iter()
         .rev()
         .collect();
-    let base = if digits.is_empty() {
+    if digits.is_empty() {
         "Unbekannter Monitor".to_string()
     } else {
         format!("Monitor {digits}")
-    };
+    }
+}
+
+/// Monitor name with the graphics adapter it is connected to.
+pub fn monitor_name(p: &Placement) -> String {
+    let m = &p.monitor;
+    let base = short_monitor_name(&m.gdi_name);
     if m.adapter.trim().is_empty() {
         base
     } else {
@@ -266,13 +334,14 @@ pub fn monitor_name(p: &Placement) -> String {
     }
 }
 
-/// Case-insensitive search over exe name, title and monitor.
-pub fn matches_filter(e: &Entry, query: &str) -> bool {
+/// Case-insensitive search over program and file name, title and monitor.
+pub fn matches_filter(e: &Entry, program: &str, query: &str) -> bool {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
         return true;
     }
     [
+        program,
         exe_file_name(&e.identity.exe_path),
         &e.identity.title,
         &monitor_name(&e.placement),
@@ -289,6 +358,7 @@ pub const NOTICE_SECS: f64 = 6.0;
 mod tests {
     use super::*;
     use crate::geometry::{MonitorRef, Rect};
+    use crate::matching::Identity;
     use std::sync::atomic::AtomicUsize;
 
     fn entry(exe: &str, title: &str) -> Entry {
@@ -343,7 +413,7 @@ mod tests {
         assert_eq!(exe_file_name("plain.exe"), "plain.exe");
         assert_eq!(state_label(ShowState::Minimized), "Minimiert");
         let e = entry("C:\\a\\app.exe", "T");
-        assert_eq!(position_text(&e.placement), "-10, 20  ·  800 × 600");
+        assert_eq!(position_text(&e.placement), "800 × 600 bei -10, 20");
         assert_eq!(monitor_name(&e.placement), "Monitor 2 (Test GPU)");
         let mut bare = e.placement.clone();
         bare.monitor = MonitorRef::default();
@@ -353,13 +423,52 @@ mod tests {
     #[test]
     fn filter_matches_name_title_monitor_state() {
         let e = entry("C:\\Tools\\Notepad.exe", "Notizen – Entwurf");
-        assert!(matches_filter(&e, ""));
-        assert!(matches_filter(&e, "  notepad "));
-        assert!(matches_filter(&e, "entwurf"));
-        assert!(matches_filter(&e, "monitor 2"));
-        assert!(matches_filter(&e, "maximiert"));
+        assert!(matches_filter(&e, "Editor", ""));
+        assert!(matches_filter(&e, "Editor", "  notepad "));
+        assert!(matches_filter(&e, "Editor", "editor"));
+        assert!(matches_filter(&e, "Editor", "entwurf"));
+        assert!(matches_filter(&e, "Editor", "monitor 2"));
+        assert!(matches_filter(&e, "Editor", "maximiert"));
         // The folder is not searched, only the file name.
-        assert!(!matches_filter(&e, "tools"));
+        assert!(!matches_filter(&e, "Editor", "tools"));
+    }
+
+    #[test]
+    fn preview_shows_where_windows_would_go() {
+        let monitor = |n: i32, primary| MonitorDesc {
+            device_id: format!("M{n}"),
+            gdi_name: format!("\\\\.\\DISPLAY{n}"),
+            adapter: "GPU".into(),
+            rect: Rect::new((n - 1) * 1000, 0, 1000, 800),
+            work: Rect::new((n - 1) * 1000, 0, 1000, 760),
+            dpi: 96,
+            primary,
+        };
+        let monitors = [monitor(1, true), monitor(2, false)];
+        let window = |state, on: &MonitorDesc, rect| {
+            let mut e = entry("a.exe", "T");
+            e.placement = Placement {
+                state,
+                restore_maximized: false,
+                rect,
+                monitor: MonitorRef::from_desc(on),
+            };
+            e
+        };
+        let small = Rect::new(1100, 10, 300, 200);
+        let entries = [
+            window(ShowState::Normal, &monitors[1], small),
+            window(ShowState::Minimized, &monitors[0], small),
+            window(ShowState::Maximized, &monitors[1], small),
+        ];
+        assert_eq!(
+            layout_preview(&entries, &monitors),
+            vec![(2, monitors[1].work), (0, small)]
+        );
+        // Second monitor unplugged: everything moves to the first one.
+        let moved = layout_preview(&entries, &monitors[..1]);
+        assert_eq!(moved[0], (2, monitors[0].work));
+        assert_eq!(moved[1].1.intersection_size(&monitors[0].work), (300, 200));
     }
 
     #[test]

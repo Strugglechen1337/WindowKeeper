@@ -16,6 +16,8 @@ pub struct Config {
     pub watch_always: bool,
     /// How long (minutes) late-appearing windows are restored after start (when `watch_always` is false).
     pub restore_watch_minutes: u32,
+    /// React to docking: choose the layout for the attached monitors and restore it.
+    pub follow_monitors: bool,
     /// Check for updates at startup (at most once per day).
     pub check_updates_on_start: bool,
     /// Unix timestamp (seconds) of the last update check.
@@ -30,6 +32,7 @@ pub struct SettingsEdit {
     pub launch_on_start: bool,
     pub watch_always: bool,
     pub restore_watch_minutes: u32,
+    pub follow_monitors: bool,
     pub check_updates_on_start: bool,
 }
 
@@ -45,6 +48,7 @@ impl Default for Config {
             launch_on_start: true,
             watch_always: true,
             restore_watch_minutes: 10,
+            follow_monitors: true,
             check_updates_on_start: true,
             last_update_check: 0,
             first_run_done: false,
@@ -66,6 +70,7 @@ impl Config {
         self.launch_on_start = s.launch_on_start;
         self.watch_always = s.watch_always;
         self.restore_watch_minutes = s.restore_watch_minutes;
+        self.follow_monitors = s.follow_monitors;
         self.check_updates_on_start = s.check_updates_on_start;
         *self = self.clone().sanitized();
         *self != before
@@ -76,6 +81,7 @@ impl Config {
             launch_on_start: self.launch_on_start,
             watch_always: self.watch_always,
             restore_watch_minutes: self.restore_watch_minutes,
+            follow_monitors: self.follow_monitors,
             check_updates_on_start: self.check_updates_on_start,
         }
     }
@@ -119,7 +125,7 @@ mod tests {
         assert!(c.launch_on_start);
         assert!(c.watch_always);
         assert_eq!(c.restore_watch_minutes, 10);
-        assert!(c.check_updates_on_start);
+        assert!(c.check_updates_on_start && c.follow_monitors);
     }
 
     #[test]
@@ -174,9 +180,10 @@ mod tests {
         assert!(!c.apply_settings(&e));
         e.restore_watch_minutes = 100_000;
         e.check_updates_on_start = false;
+        e.follow_monitors = false;
         assert!(c.apply_settings(&e));
         assert_eq!(c.restore_watch_minutes, 24 * 60);
-        assert!(!c.check_updates_on_start);
+        assert!(!c.check_updates_on_start && !c.follow_monitors);
         assert_eq!(c.last_update_check, 7);
         assert!(c.first_run_done);
     }
