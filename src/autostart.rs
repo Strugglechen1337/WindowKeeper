@@ -1,4 +1,5 @@
-//! Autostart via HKCU\...\Run (the only registry use of this app).
+//! Autostart via HKCU\...\Run (the only registry key this app writes) and the
+//! list of other programs Windows starts at login (only read).
 
 use std::path::Path;
 
@@ -18,36 +19,122 @@ pub fn points_to(stored: &str, exe: &Path) -> bool {
     norm(stored) == norm(&exe.display().to_string())
 }
 
+/// Program of a `Run` command line, without quotes and arguments.
+pub fn command_exe(command: &str) -> Option<&str> {
+    let c = command.trim();
+    if let Some(rest) = c.strip_prefix('"') {
+        return rest.split('"').next().filter(|p| !p.is_empty());
+    }
+    let end = c.to_ascii_lowercase().find(".exe")? + ".exe".len();
+    Some(&c[..end])
+}
+
+/// Task Manager stores in the first byte whether an autostart entry is active
+/// (even) or switched off (odd). No data: never touched, active.
+pub fn is_approved(data: &[u8]) -> bool {
+    data.first().is_none_or(|b| b % 2 == 0)
+}
+
 #[cfg(windows)]
 pub use imp::*;
 
 #[cfg(windows)]
 mod imp {
     use super::*;
-    use windows::core::{w, PCWSTR};
-    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::core::{w, PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-        HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
+        RegCloseKey, RegDeleteValueW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW,
+        RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE,
+        REG_SAM_FLAGS, REG_SZ,
     };
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    fn open(access: windows::Win32::System::Registry::REG_SAM_FLAGS) -> Option<HKEY> {
+    fn open(access: REG_SAM_FLAGS) -> Option<HKEY> {
+        open_key(HKEY_CURRENT_USER, RUN_KEY, access)
+    }
+
+    fn open_key(root: HKEY, path: &str, access: REG_SAM_FLAGS) -> Option<HKEY> {
         let mut key = HKEY::default();
-        let key_path = wide(RUN_KEY);
-        let rc = unsafe {
-            RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                PCWSTR(key_path.as_ptr()),
-                0,
-                access,
-                &mut key,
-            )
-        };
+        let path = wide(path);
+        let rc = unsafe { RegOpenKeyExW(root, PCWSTR(path.as_ptr()), 0, access, &mut key) };
         (rc == ERROR_SUCCESS).then_some(key)
+    }
+
+    /// Names and raw data of all values of a key; empty if it does not exist.
+    fn values(root: HKEY, path: &str) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        let Some(key) = open_key(root, path, KEY_READ) else {
+            return out;
+        };
+        // Registry limit for value names, so only the data can be too long.
+        let mut name = vec![0u16; 16_384];
+        let mut data = vec![0u8; 8192];
+        for i in 0.. {
+            let mut name_len = name.len() as u32;
+            let mut len = data.len() as u32;
+            let rc = unsafe {
+                RegEnumValueW(
+                    key,
+                    i,
+                    PWSTR(name.as_mut_ptr()),
+                    &mut name_len,
+                    None,
+                    None,
+                    Some(data.as_mut_ptr()),
+                    Some(&mut len),
+                )
+            };
+            if rc == ERROR_MORE_DATA {
+                continue;
+            }
+            if rc != ERROR_SUCCESS {
+                break;
+            }
+            out.push((
+                String::from_utf16_lossy(&name[..name_len as usize]),
+                data[..len as usize].to_vec(),
+            ));
+        }
+        unsafe {
+            let _ = RegCloseKey(key);
+        }
+        out
+    }
+
+    /// Programs Windows starts at login through the `Run` keys, without the
+    /// entries switched off in Task Manager.
+    pub fn startup_exes() -> Vec<String> {
+        const RUN_KEY_32: &str = r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run";
+        const APPROVED: &str =
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved";
+        let mut out = Vec::new();
+        for (root, run, approved) in [
+            (HKEY_CURRENT_USER, RUN_KEY, "Run"),
+            (HKEY_LOCAL_MACHINE, RUN_KEY, "Run"),
+            (HKEY_LOCAL_MACHINE, RUN_KEY_32, "Run32"),
+        ] {
+            let states = values(root, &format!(r"{APPROVED}\{approved}"));
+            for (name, data) in values(root, run) {
+                let off = states
+                    .iter()
+                    .any(|(n, state)| n.eq_ignore_ascii_case(&name) && !is_approved(state));
+                let text: Vec<u16> = data
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| u16::from_le_bytes(*b))
+                    .take_while(|&c| c != 0)
+                    .collect();
+                if !off {
+                    out.extend(command_exe(&String::from_utf16_lossy(&text)).map(String::from));
+                }
+            }
+        }
+        out
     }
 
     /// Currently stored autostart command, if any.
@@ -127,5 +214,27 @@ mod tests {
         assert!(points_to(&command_for(p), p));
         assert!(points_to(r"c:\program files\wk\windowkeeper.exe", p));
         assert!(!points_to(r#""D:\WindowKeeper.exe""#, p));
+    }
+
+    #[test]
+    fn program_of_a_run_command() {
+        assert_eq!(
+            command_exe(r#""C:\Program Files\App\App.exe" --tray"#),
+            Some(r"C:\Program Files\App\App.exe")
+        );
+        assert_eq!(
+            command_exe(r"C:\Program Files\App\App.EXE /background"),
+            Some(r"C:\Program Files\App\App.EXE")
+        );
+        assert_eq!(command_exe(""), None);
+        assert_eq!(command_exe("\""), None);
+    }
+
+    #[test]
+    fn entries_switched_off_in_task_manager() {
+        assert!(is_approved(&[]));
+        assert!(is_approved(&[2, 0, 0]));
+        assert!(is_approved(&[6, 0, 0]));
+        assert!(!is_approved(&[3, 0, 0]));
     }
 }

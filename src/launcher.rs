@@ -47,6 +47,21 @@ const NON_LAUNCHABLE: &[&str] = &[
     "cdviewer.exe",
 ];
 
+/// Apps that keep running without a window and answer another start by showing
+/// it. Any other app without a window lives in the tray on purpose: starting it
+/// again gains nothing and may only bring up an "already running" message.
+const REOPENS_WINDOW: &[&str] = &[
+    "msedge.exe",
+    "chrome.exe",
+    "brave.exe",
+    "vivaldi.exe",
+    "opera.exe",
+    "outlook.exe",
+    "olk.exe",
+    "teams.exe",
+    "ms-teams.exe",
+];
+
 /// Resolved launch method for a saved application.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchTarget {
@@ -71,6 +86,12 @@ pub fn is_launchable_exe(path: &str) -> bool {
         return false;
     }
     !NON_LAUNCHABLE.iter().any(|&n| n.eq_ignore_ascii_case(name))
+}
+
+/// True if starting this app again while it runs without a window shows one.
+pub fn reopens_window(path: &str) -> bool {
+    let name = exe_file_name(path).trim();
+    REOPENS_WINDOW.iter().any(|&n| n.eq_ignore_ascii_case(name))
 }
 
 /// Choose which executables from `layout` should be started at boot/startup.
@@ -100,6 +121,8 @@ pub const LOGIN_SETTLE: Duration = Duration::from_secs(20);
 const MIN_SETTLE: Duration = Duration::from_secs(2);
 /// How long a running app without a window may take to show one.
 pub const WINDOW_GRACE: Duration = Duration::from_secs(45);
+/// How long after login Windows may take to start the apps in its autostart.
+pub const AUTOSTART_GRACE: Duration = Duration::from_secs(120);
 
 /// Delay before the first launch, given how long the desktop shell is running
 /// (`None`: it is not up yet).
@@ -113,19 +136,29 @@ pub fn settle_delay(shell_age: Option<Duration>) -> Duration {
 pub enum LaunchDecision {
     /// The app already has a window.
     Skip,
-    /// The app is starting by itself, wait for its window.
+    /// The app runs in the tray and stays there.
+    Background,
+    /// The app is starting by itself, wait for it.
     Wait,
     Launch,
 }
 
 /// Decide right before a launch. `running_for` is how long the process has been
 /// seen without a window (`None`: not running). After [`WINDOW_GRACE`] the app
-/// sits in the background (Edge startup boost, Teams in the tray); launching
-/// it then only brings up its window.
-pub fn decide_launch(has_window: bool, running_for: Option<Duration>) -> LaunchDecision {
+/// sits in the background; it is only launched again if that brings up its
+/// window (`reopens`, see [`reopens_window`]). `autostart_due`: Windows is
+/// still going to start the app itself.
+pub fn decide_launch(
+    has_window: bool,
+    running_for: Option<Duration>,
+    reopens: bool,
+    autostart_due: bool,
+) -> LaunchDecision {
     match running_for {
         _ if has_window => LaunchDecision::Skip,
         Some(t) if t < WINDOW_GRACE => LaunchDecision::Wait,
+        Some(_) if !reopens => LaunchDecision::Background,
+        None if autostart_due => LaunchDecision::Wait,
         _ => LaunchDecision::Launch,
     }
 }
@@ -291,7 +324,7 @@ pub fn resolve_launch_target(
 /// themselves at login and would otherwise be opened twice.
 #[cfg(windows)]
 pub fn launch_staggered(paths: Vec<String>) {
-    use crate::winapi;
+    use crate::{autostart, winapi};
     use crate::{log_info, log_warn};
     use std::time::Instant;
 
@@ -303,12 +336,17 @@ pub fn launch_staggered(paths: Vec<String>) {
         log_info!("App-Start beginnt in {} s", delay.as_secs());
         std::thread::sleep(delay);
         let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-        // Path and the time its process was first seen without a window.
-        let mut queue: Vec<(String, Option<Instant>)> =
-            paths.into_iter().map(|p| (p, None)).collect();
+        let autostart: HashSet<String> = autostart::startup_exes()
+            .iter()
+            .map(|p| canonical_exe_key(p))
+            .collect();
+        // Path, the time its process was first seen without a window and
+        // whether waiting for it has been logged.
+        let mut queue: Vec<(String, Option<Instant>, bool)> =
+            paths.into_iter().map(|p| (p, None, false)).collect();
         while !queue.is_empty() {
             let mut waiting = Vec::new();
-            for (raw, seen) in queue {
+            for (raw, seen, logged) in queue {
                 let name = exe_file_name(&raw).to_string();
                 let key = canonical_exe_key(&raw);
                 let is_in = |v: Vec<String>| v.iter().any(|p| canonical_exe_key(p) == key);
@@ -316,13 +354,23 @@ pub fn launch_staggered(paths: Vec<String>) {
                 let since =
                     is_in(winapi::running_exes()).then(|| seen.unwrap_or_else(Instant::now));
                 let has_window = is_in(winapi::windowed_exes());
-                match decide_launch(has_window, since.map(|t| t.elapsed())) {
+                let autostart_due = autostart.contains(&key)
+                    && winapi::shell_age().is_none_or(|age| age < AUTOSTART_GRACE);
+                match decide_launch(
+                    has_window,
+                    since.map(|t| t.elapsed()),
+                    reopens_window(&raw),
+                    autostart_due,
+                ) {
                     LaunchDecision::Skip => log_info!("App läuft bereits, kein Start: {name}"),
+                    LaunchDecision::Background => {
+                        log_info!("App läuft im Infobereich, kein Start: {name}")
+                    }
                     LaunchDecision::Wait => {
-                        if seen.is_none() {
-                            log_info!("App startet bereits selbst, warte auf ihr Fenster: {name}");
+                        if !logged {
+                            log_info!("App startet selbst, warte auf sie: {name}");
                         }
-                        waiting.push((raw, since));
+                        waiting.push((raw, since, true));
                     }
                     LaunchDecision::Launch => {
                         let target = resolve_launch_target(
@@ -475,14 +523,43 @@ mod tests {
     #[test]
     fn apps_that_start_themselves_are_not_launched_twice() {
         let s = Duration::from_secs;
-        assert_eq!(decide_launch(true, None), LaunchDecision::Skip);
-        assert_eq!(decide_launch(true, Some(s(99))), LaunchDecision::Skip);
-        assert_eq!(decide_launch(false, Some(s(0))), LaunchDecision::Wait);
+        let decide = |window, since| decide_launch(window, since, true, false);
+        assert_eq!(decide(true, None), LaunchDecision::Skip);
+        assert_eq!(decide(true, Some(s(99))), LaunchDecision::Skip);
+        assert_eq!(decide(false, Some(s(0))), LaunchDecision::Wait);
+        assert_eq!(decide(false, Some(WINDOW_GRACE)), LaunchDecision::Launch);
+        assert_eq!(decide(false, None), LaunchDecision::Launch);
+    }
+
+    #[test]
+    fn tray_apps_are_not_started_again() {
+        assert!(reopens_window(
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+        ));
+        assert!(!reopens_window(r"C:\Apps\TrayTool.exe"));
+        let grace = Some(WINDOW_GRACE);
         assert_eq!(
-            decide_launch(false, Some(WINDOW_GRACE)),
+            decide_launch(false, grace, false, false),
+            LaunchDecision::Background
+        );
+        // Not running at all: started as before.
+        assert_eq!(
+            decide_launch(false, None, false, false),
             LaunchDecision::Launch
         );
-        assert_eq!(decide_launch(false, None), LaunchDecision::Launch);
+    }
+
+    #[test]
+    fn apps_in_the_windows_autostart_are_left_to_windows() {
+        assert_eq!(
+            decide_launch(false, None, false, true),
+            LaunchDecision::Wait
+        );
+        assert_eq!(decide_launch(true, None, false, true), LaunchDecision::Skip);
+        assert_eq!(
+            decide_launch(false, Some(WINDOW_GRACE), false, true),
+            LaunchDecision::Background
+        );
     }
 
     #[test]
